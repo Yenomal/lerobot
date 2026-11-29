@@ -1,4 +1,4 @@
-"""Marker displacement and its coordinate normalization."""
+"""Tactile marker representations and coordinate normalization."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -28,12 +28,14 @@ def marker_features():
 
 
 @pytest.mark.parametrize("tcn", [False, True])
-def test_delta_encoder_widths_values_and_training_cached_parity(make_model, tcn):
+@pytest.mark.parametrize("delta", [False, True], ids=["current_only", "delta"])
+def test_tactile_encoder_widths_values_and_training_cached_parity(make_model, tcn, delta):
     torch.manual_seed(63)
     model = VLAFlowMatching(
         replace(
             make_model(tactile=True, enabled=False).config,
-            use_tactile_delta=True,
+            use_tactile_delta=delta,
+            use_tactile_current_only=not delta,
             use_vlm_tactile_token=True,
             use_tactile_tcn=tcn,
             tactile_token_history_length=(5 if tcn else 3),
@@ -45,13 +47,18 @@ def test_delta_encoder_widths_values_and_training_cached_parity(make_model, tcn)
     handle = model.tactile_encoder.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
     model._encode_tactile(batch)
     handle.remove()
-    expected = torch.cat(
-        [value[:, :, 1].flatten(2) - value[:, :, 0].flatten(2) for value in batch.values()], -1
-    )
+    expected = torch.cat([value[:, :, 1].flatten(2) for value in batch.values()], -1)
+    if delta:
+        expected -= torch.cat([value[:, :, 0].flatten(2) for value in batch.values()], -1)
     torch.testing.assert_close(captured[0], expected.reshape(-1, 252))
     model._encode_tactile(batch, vlm=True)
     assert model.tactile_encoder[0].in_features == model.vlm_tactile_encoder[0].in_features == 252
-    shifted = {key: value + torch.randn(2, 5 if tcn else 3, 1, 63, 2) for key, value in batch.items()}
+    shifted = {key: value.clone() for key, value in batch.items()}
+    for value in shifted.values():
+        shift = torch.randn_like(value[:, :, 0])
+        value[:, :, 0] += shift
+        if delta:
+            value[:, :, 1] += shift
     torch.testing.assert_close(model._encode_tactile(batch), model._encode_tactile(shifted))
     policy = object.__new__(SmolVLAPolicy)
     nn.Module.__init__(policy)
@@ -112,8 +119,10 @@ def test_saved_processor_stats_do_not_distort_delta(monkeypatch):
     assert normalizer.normalize_observation_keys == {"observation.state"}
 
 
-@pytest.mark.parametrize("delta", [False, True])
-def test_image_size_normalization_saved_processor_and_model_input(make_model, monkeypatch, tmp_path, delta):
+@pytest.mark.parametrize("marker_mode", ["pair", "delta", "current_only"])
+def test_image_size_normalization_saved_processor_and_model_input(
+    make_model, monkeypatch, tmp_path, marker_mode
+):
     class StubTokenizer:
         def __call__(self, *args, **kwargs):
             return {"input_ids": torch.ones(1, 2, dtype=torch.long), "attention_mask": torch.ones(1, 2)}
@@ -126,7 +135,8 @@ def test_image_size_normalization_saved_processor_and_model_input(make_model, mo
     )
     config = replace(
         make_model(tactile=True, enabled=False).config,
-        use_tactile_delta=delta,
+        use_tactile_delta=marker_mode == "delta",
+        use_tactile_current_only=marker_mode == "current_only",
         tactile_normalization="image_size",
         tactile_token_history_length=5,
         input_features={
@@ -167,35 +177,45 @@ def test_image_size_normalization_saved_processor_and_model_input(make_model, mo
     inputs = []
     with model.tactile_encoder.register_forward_pre_hook(lambda module, args: inputs.append(args[0])):
         model._encode_tactile(restored)
-    expected = (
-        torch.full((5, 252), 0.25)
-        if delta
-        else torch.cat([fresh[key].flatten(2) for key in marker_features()], dim=-1).squeeze(0)
-    )
+    if marker_mode == "delta":
+        expected = torch.full((5, 252), 0.25)
+    elif marker_mode == "current_only":
+        expected = torch.tensor([0.5, 0.75]).repeat(5, 126)
+    else:
+        expected = torch.cat([fresh[key].flatten(2) for key in marker_features()], dim=-1).squeeze(0)
     torch.testing.assert_close(inputs[0], expected)
 
 
-def test_delta_reconstruction_target_and_legacy_config(make_model, tmp_path):
+@pytest.mark.parametrize("delta", [False, True], ids=["current_only", "delta"])
+def test_tactile_reconstruction_target_and_legacy_config(make_model, tmp_path, delta):
     config = replace(
         make_model(tactile=True, enabled=False).config,
-        use_tactile_delta=True,
+        use_tactile_delta=delta,
+        use_tactile_current_only=not delta,
         use_tactile_reconstruction=True,
         input_features=marker_features(),
     )
     model = VLAFlowMatching(config)
     batch = {key: torch.randn(2, 1, 2, 63, 2) for key in marker_features()}
     embedding = model._encode_tactile(batch)[:, -1]
-    target = torch.cat(
-        [value[:, -1, 1].flatten(1) - value[:, -1, 0].flatten(1) for value in batch.values()], -1
-    )
+    target = torch.cat([value[:, -1, 1].flatten(1) for value in batch.values()], -1)
+    if delta:
+        target -= torch.cat([value[:, -1, 0].flatten(1) for value in batch.values()], -1)
     assert model.tactile_reconstruction[-1].out_features == 252
     lang = torch.ones(2, 2, dtype=torch.long)
     losses = model([], [], lang, lang.bool(), torch.randn(2, 6), torch.randn(2, 4, 6), tactile_batch=batch)
     torch.testing.assert_close(losses[:, 0], (model.tactile_reconstruction(embedding) - target).square())
     assert not SmolVLAConfig().use_tactile_delta
+    assert not SmolVLAConfig().use_tactile_current_only
     config.save_pretrained(tmp_path)
-    assert SmolVLAConfig.from_pretrained(tmp_path).use_tactile_delta
+    loaded = SmolVLAConfig.from_pretrained(tmp_path)
+    assert loaded.use_tactile_delta == delta
+    assert loaded.use_tactile_current_only == (not delta)
     with pytest.raises(ValueError, match="use_tactile_delta requires"):
         SmolVLAConfig(use_tactile_delta=True)
+    with pytest.raises(ValueError, match="use_tactile_current_only requires"):
+        SmolVLAConfig(use_tactile_current_only=True)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        SmolVLAConfig(use_tactile=True, use_tactile_delta=True, use_tactile_current_only=True)
     with pytest.raises(ValueError, match="marker shape"):
         model._tactile_marker_values(torch.randn(2, 3, 63, 2))

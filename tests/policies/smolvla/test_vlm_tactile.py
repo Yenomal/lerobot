@@ -251,7 +251,8 @@ def test_vlm_tactile_bf16_autocast_forward_and_backward(make_model, fm, tcn):
 
 @pytest.mark.parametrize("fm_length,vlm_length", [(2, 5), (7, 2)])
 @pytest.mark.parametrize("tcn", [False, True])
-def test_separate_lengths_training_delay_and_cached_parity(make_model, fm_length, vlm_length, tcn):
+@pytest.mark.parametrize("fm_stride", [1, 5])
+def test_separate_lengths_training_delay_and_cached_parity(make_model, fm_length, vlm_length, tcn, fm_stride):
     if tcn:
         fm_length, vlm_length = fm_length * 5, vlm_length * 5
     template = make_model(enabled=False, tactile=True)
@@ -260,21 +261,22 @@ def test_separate_lengths_training_delay_and_cached_parity(make_model, fm_length
         use_vlm_tactile_token=True,
         use_tactile_tcn=tcn,
         fm_tactile_token_history_length=fm_length,
+        fm_tactile_token_history_stride=fm_stride,
         vlm_tactile_token_history_length=vlm_length,
     )
     model = VLAFlowMatching(config)
-    window = max(fm_length, vlm_length + 4)
+    offsets = config.tactile_observation_delta_indices
+    window = len(offsets)
     batch = {
-        k: torch.arange(float(window)).reshape(1, window, 1, 1, 1).expand(2, window, 2, 3, 2)
+        k: torch.tensor(offsets, dtype=torch.float32).reshape(1, window, 1, 1, 1).expand(2, window, 2, 3, 2)
         for k in inputs()
     }
     batch["observation_delay_tokens"] = torch.tensor([2, 0])
     fm_frames = model._tactile_frame_values(batch)[0]
     vlm_frames = model._tactile_frame_values(batch, vlm=True)[0]
-    assert fm_frames[0, :, 0, 0, 0].tolist() == list(range(window - fm_length, window))
-    assert vlm_frames[0, :, 0, 0, 0].tolist() == list(range(window - 2 - vlm_length, window - 2))
-    assert vlm_frames[1, :, 0, 0, 0].tolist() == list(range(window - vlm_length, window))
-    assert len(config.tactile_observation_delta_indices) == window
+    assert fm_frames[0, :, 0, 0, 0].tolist() == [i * fm_stride for i in range(1 - fm_length, 1)]
+    assert vlm_frames[0, :, 0, 0, 0].tolist() == list(range(-1 - vlm_length, -1))
+    assert vlm_frames[1, :, 0, 0, 0].tolist() == list(range(1 - vlm_length, 1))
     fm_embedding, vlm_embedding = model._encode_tactile(batch), model._encode_tactile(batch, vlm=True)
     assert model._tactile_token_count(fm_embedding) == (fm_length // 5 if tcn else fm_length)
     assert (1 if vlm_embedding.ndim == 2 else vlm_embedding.shape[1]) == (
@@ -301,13 +303,17 @@ def test_separate_lengths_training_delay_and_cached_parity(make_model, fm_length
 
 
 @pytest.mark.parametrize("fm_length,vlm_length", [(2, 5), (7, 2)])
-def test_separate_runtime_queues_for_full_and_split_paths(make_model, monkeypatch, fm_length, vlm_length):
+@pytest.mark.parametrize("fm_stride", [1, 5])
+def test_separate_runtime_queues_for_full_and_split_paths(
+    make_model, monkeypatch, fm_length, vlm_length, fm_stride
+):
     template = make_model(enabled=False, tactile=True)
     model = VLAFlowMatching(
         replace(
             template.config,
             use_vlm_tactile_token=True,
             fm_tactile_token_history_length=fm_length,
+            fm_tactile_token_history_stride=fm_stride,
             vlm_tactile_token_history_length=vlm_length,
         )
     )
@@ -326,7 +332,8 @@ def test_separate_runtime_queues_for_full_and_split_paths(make_model, monkeypatc
         return torch.zeros(2, 4, 6)
 
     monkeypatch.setattr(model, "sample_actions", sample)
-    for step in range(max(fm_length, vlm_length) + 1):
+    fm_span = 1 + (fm_length - 1) * fm_stride
+    for step in range(max(fm_span, vlm_length) + 1):
         batch = {k: torch.full((2, 2, 3, 2), float(step)) for k in inputs()}
         batch.update(
             {
@@ -339,7 +346,7 @@ def test_separate_runtime_queues_for_full_and_split_paths(make_model, monkeypatc
         fm_frames, vlm_frames = captures[-1]
         assert fm_frames.shape[1] == fm_length and vlm_frames.shape[1] == vlm_length
         assert fm_frames[0, :, 0, 0, 0].tolist() == [
-            float(max(0, step - lag)) for lag in reversed(range(fm_length))
+            float(max(0, step - lag * fm_stride)) for lag in reversed(range(fm_length))
         ]
         assert vlm_frames[0, :, 0, 0, 0].tolist() == [
             float(max(0, step - lag)) for lag in reversed(range(vlm_length))
@@ -349,7 +356,7 @@ def test_separate_runtime_queues_for_full_and_split_paths(make_model, monkeypatc
     assert not policy._tactile_history
     assert len(policy._vlm_tactile_history["observation.tactile.left_marker"]) == vlm_length
     policy._prepare_batch(dict(batch))
-    assert len(policy._tactile_history["observation.tactile.left_marker"]) == fm_length
+    assert len(policy._tactile_history["observation.tactile.left_marker"]) == fm_span
     policy.reset()
     assert not policy._tactile_history and not policy._vlm_tactile_history
 
@@ -357,23 +364,36 @@ def test_separate_runtime_queues_for_full_and_split_paths(make_model, monkeypatc
 def test_history_length_config_legacy_fallback_validation_and_round_trip(tmp_path):
     legacy = SmolVLAConfig(tactile_token_history_length=7)
     assert legacy.get_tactile_history_length() == legacy.get_tactile_history_length(vlm=True) == 7
-    config = replace(legacy, fm_tactile_token_history_length=2, vlm_tactile_token_history_length=5)
+    assert legacy.fm_tactile_token_history_stride == 1
+    config = replace(
+        legacy,
+        fm_tactile_token_history_length=2,
+        fm_tactile_token_history_stride=5,
+        vlm_tactile_token_history_length=5,
+    )
     config.save_pretrained(tmp_path)
     loaded = SmolVLAConfig.from_pretrained(tmp_path)
     assert loaded.get_tactile_history_length() == 2 and loaded.get_tactile_history_length(vlm=True) == 5
+    assert loaded.fm_tactile_token_history_stride == 5
     assert replace(legacy, vlm_tactile_token_history_length=3).get_tactile_history_length() == 7
-    for name in ("fm_tactile_token_history_length", "vlm_tactile_token_history_length"):
+    for name in (
+        "fm_tactile_token_history_length",
+        "fm_tactile_token_history_stride",
+        "vlm_tactile_token_history_length",
+    ):
         with pytest.raises(ValueError, match=f"{name} must be positive"):
             replace(legacy, **{name: 0})
 
 
-def test_runtime_external_history_skips_policy_queues_and_selects_branch_windows(make_model):
+@pytest.mark.parametrize("fm_stride", [1, 5])
+def test_runtime_external_history_skips_policy_queues_and_selects_branch_windows(make_model, fm_stride):
     template = make_model(enabled=False, tactile=True)
     model = VLAFlowMatching(
         replace(
             template.config,
             use_vlm_tactile_token=True,
             fm_tactile_token_history_length=2,
+            fm_tactile_token_history_stride=fm_stride,
             vlm_tactile_token_history_length=5,
         )
     )
@@ -383,7 +403,8 @@ def test_runtime_external_history_skips_policy_queues_and_selects_branch_windows
     policy.prepare_images = lambda batch: ([], [])
     policy.reset()
     policy.eval()
-    batch = {k: torch.arange(5.0).reshape(1, 5, 1, 1, 1).expand(2, 5, 2, 3, 2) for k in inputs()}
+    window = max(5, fm_stride + 1)
+    batch = {k: torch.arange(window).reshape(1, window, 1, 1, 1).expand(2, window, 2, 3, 2) for k in inputs()}
     batch["_runtime_tactile_history"] = True
     batch.update(
         {
@@ -396,8 +417,8 @@ def test_runtime_external_history_skips_policy_queues_and_selects_branch_windows
     assert not policy._tactile_history and not policy._vlm_tactile_history
     fm_frames = model._tactile_frame_values(prepared)[0]
     vlm_frames = model._tactile_frame_values(prepared, vlm=True)[0]
-    assert fm_frames[0, :, 0, 0, 0].tolist() == [3, 4]
-    assert vlm_frames[0, :, 0, 0, 0].tolist() == [0, 1, 2, 3, 4]
+    assert fm_frames[0, :, 0, 0, 0].tolist() == [window - 1 - fm_stride, window - 1]
+    assert vlm_frames[0, :, 0, 0, 0].tolist() == list(range(window - 5, window))
     cache = policy.encode_prefix(dict(batch))
     assert cache["prefix_pad_masks"].shape[1] == 8
     assert not policy._tactile_history and not policy._vlm_tactile_history

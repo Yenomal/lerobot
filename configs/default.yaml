@@ -98,8 +98,19 @@ policy:
   use_tactile: false
   tactile_normalization: legacy  # image_size scales marker x/y by 320/240 before encoding.
   use_tactile_delta: false  # Subtract baseline after tactile preprocessing.
+  use_tactile_current_only: false  # Encode only current marker coordinates after preprocessing.
+  use_tactile_mirror: false  # Reflect the right 7-row by 9-column UniVTAC marker grid horizontally.
   use_tactile_finger_tokens: false  # Separate left/right tokens; learned finger IDs 0/1 per branch.
+  use_fm_tactile_patch_tokens: false  # Six joint left/right 4-by-3 marker patches per FM frame.
+  use_fm_tactile_global_token: false  # Add one full-grid token per frame in patch mode.
+  use_fm_tactile_transformer: false  # Fuse each frame's patches and learned CLS using self-attention.
+  fm_tactile_transformer_num_layers: 1
+  fm_tactile_cls_injection: joint_kv  # joint_kv, token, cross_attention, or adaln.
+  fm_tactile_cls_attention: bidirectional  # bidirectional or cls_reads_patches.
+  use_fm_tactile_cls_kv_self_attention: false  # Include cached CLS K/V in FM self-attention.
   use_tactile_adarms: false  # AdaLN-Zero: per-layer RMSNorm scale/shift + zero residual gates.
+  tactile_adarms_target: all_tokens  # all_tokens, ca0, first_chunk, or all_actions.
+  tactile_adarms_per_token: false  # Add FM token position to the tactile condition.
   use_tactile_hmm: false  # Use the K=8 state from dataset meta/hmm.json for tactile AdaLN-Zero.
   use_fm_tactile_token: false
   fm_tactile_all_actions: false  # Let every action in the horizon read FM tactile K/V.
@@ -115,6 +126,10 @@ policy:
   vlm_context_reads_tactile: true  # Master permission for non-tactile VLM queries to read tactile.
   fm_tactile_reads_vlm_tactile: true  # Allow FM tactile queries to read VLM tactile K/V.
   use_tactile_cross_attention: false  # CA0 and the tactile block read live FM tactile K/V.
+  use_fm_tactile_kv_cache: false  # Project encoded history into each FM cross-attention layer.
+  use_fm_tactile_kv_self_attention: false  # Also project encoded history into FM self-attention layers.
+  use_fm_tactile_serial_attention: false  # Read tactile K/V in a separate residual attention in every FM layer.
+  fm_tactile_kv_scope: ca0  # ca0, first_chunk, or all_actions.
   use_tactile_self_attention: true  # Tactile receivers read FM tactile in self-attention layers.
   use_tactile_cfg_gate: false
   use_tactile_reconstruction: false  # Frozen encoder/TCN output -> MLP -> current normalized tactile markers.
@@ -127,6 +142,7 @@ policy:
   tactile_no_vlm_attention: false  # Tactile queries read only the tactile block, without VLM prefix K/V.
   tactile_token_history_length: 1  # Legacy fallback when a branch length is null.
   fm_tactile_token_history_length: null  # FM history frames, including the current frame.
+  fm_tactile_token_history_stride: 1  # Frame interval between successive FM tactile samples.
   vlm_tactile_token_history_length: null  # VLM history frames at prefix refreshes.
   tactile_feature_names:
     - observation.tactile.left_marker

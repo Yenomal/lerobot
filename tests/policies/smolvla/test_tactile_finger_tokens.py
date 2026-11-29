@@ -225,3 +225,38 @@ def test_finger_config_defaults_and_round_trip(tmp_path):
     assert SmolVLAConfig.from_pretrained(tmp_path).use_tactile_finger_tokens
     with pytest.raises(ValueError, match="requires use_tactile=True"):
         SmolVLAConfig(use_tactile_finger_tokens=True)
+
+
+@pytest.mark.parametrize("mode", ["delta", "current", "both"])
+@pytest.mark.parametrize("split", [False, True])
+def test_tactile_mirror_aligns_both_history_frames_before_encoding(make_model, mode, split):
+    config = replace(
+        make_model(tactile=True, enabled=False).config,
+        tactile_normalization="image_size",
+        use_tactile_mirror=True,
+        use_tactile_delta=mode == "delta",
+        use_tactile_current_only=mode == "current",
+        use_tactile_finger_tokens=split,
+        use_vlm_tactile_token=True,
+        tactile_token_history_length=2,
+    )
+    model = VLAFlowMatching(config)
+    left = torch.arange(504, dtype=torch.float32).reshape(1, 2, 2, 7, 9, 2) / 1024
+    right = left.flip(4).clone()
+    right[..., 0] = 1.0 - right[..., 0]
+    data = {
+        "observation.tactile.left_marker": left.flatten(3, 4),
+        "observation.tactile.right_marker": right.flatten(3, 4),
+    }
+    left_features = {"delta": left[:, :, 1] - left[:, :, 0], "current": left[:, :, 1], "both": left}[mode]
+    left_features = left_features.flatten(2)
+    expected = torch.stack((left_features, left_features), dim=2)
+    if not split:
+        expected = expected.flatten(2)
+
+    for vlm, encoder in ((False, model.tactile_encoder), (True, model.vlm_tactile_encoder)):
+        inputs = []
+        handle = encoder.register_forward_pre_hook(lambda module, args, inputs=inputs: inputs.append(args[0]))
+        model._encode_tactile(data, vlm=vlm)
+        handle.remove()
+        torch.testing.assert_close(inputs[0], expected.reshape_as(inputs[0]))

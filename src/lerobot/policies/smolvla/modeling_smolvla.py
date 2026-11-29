@@ -89,9 +89,17 @@ from ..utils import (
     populate_queues,
 )
 from .configuration_smolvla import FM_TACTILE_SUMMARY_OFFSETS, SmolVLAConfig
-from .smolvlm_with_expert import SmolVLMWithExpertModel
+from .smolvlm_with_expert import SmolVLMWithExpertModel, TactileKVCache, cross_attention_position_ids
 from .tactile_cfg_logging import TactileCFGLambdaLogger
 from .tactile_hmm import TACTILE_HMM_RAW, TACTILE_HMM_STATE, TACTILE_HMM_STATES, TactileHMM
+
+FM_TACTILE_GRID_SHAPE = (7, 9)
+FM_TACTILE_PATCH_ROW_STARTS = (0, 3)
+FM_TACTILE_PATCH_COL_STARTS = (0, 3, 6)
+FM_TACTILE_PATCH_COUNT = len(FM_TACTILE_PATCH_ROW_STARTS) * len(FM_TACTILE_PATCH_COL_STARTS)
+FM_TACTILE_PATCH_HEIGHT = 4
+FM_TACTILE_PATCH_WIDTH = 3
+FM_TACTILE_PATCH_FEATURES = FM_TACTILE_PATCH_HEIGHT * FM_TACTILE_PATCH_WIDTH * 2 * 2
 
 
 def normalize(x, min_val, max_val):
@@ -213,18 +221,11 @@ class SmolVLAPolicy(PreTrainedPolicy):
         was_training = self.training
         self.eval()
         with torch.no_grad():
-            flat = torch.cat(
-                [self.model._tactile_marker_values(value).flatten(1) for value in tactile_batch.values()],
-                dim=-1,
+            inputs = self.model._tactile_encoder_inputs(
+                tactile_batch["observation.tactile.left_marker"],
+                tactile_batch["observation.tactile.right_marker"],
             )
-            if self.config.use_tactile_finger_tokens:
-                widths = [
-                    self.model._tactile_marker_values(value).flatten(1).shape[-1]
-                    for value in tactile_batch.values()
-                ]
-                if widths[0] != widths[1]:
-                    raise ValueError("Finger tokens require matching left/right marker widths")
-                flat = flat[:, : widths[0]]
+            flat = inputs.reshape(-1, inputs.shape[-1])
             for encoder in pending:
                 encoder(flat.to(encoder[0].weight.dtype))
         if was_training:
@@ -237,7 +238,9 @@ class SmolVLAPolicy(PreTrainedPolicy):
         initialize_lazy = getattr(model, "initialize_lazy_parameters", None)
         if callable(initialize_lazy):
             initialize_lazy()
-        if getattr(model.config, "use_fm_tactile_token", False):
+        if getattr(model.config, "use_fm_tactile_token", False) or getattr(
+            model.config, "fm_tactile_kv_uses_ca0", False
+        ):
             # model_file identifies the weights actually loaded, including
             # resumed/EMA checkpoints; config.pretrained_path may name a base model.
             model.model._tactile_cfg_lambda_logger = TactileCFGLambdaLogger(Path(model_file).parent)
@@ -581,7 +584,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
         if (
             update_tactile_history
             and self.config.use_tactile
-            and (self.config.use_fm_tactile_token or getattr(self.config, "use_vlm_tactile_token", False))
+            and (self.config.has_fm_tactile_history or self.config.use_vlm_tactile_token)
             and not self.training
         ):
             for side in ("left", "right"):
@@ -599,44 +602,46 @@ class SmolVLAPolicy(PreTrainedPolicy):
                 if not torch.is_tensor(value):
                     value = torch.as_tensor(value)
                 if batch.get("_runtime_tactile_history", False):
-                    # Runtime-owned history is already sampled before dispatch.
-                    # Keep it intact for independent VLM/FM window selection.
+                    # Runtime already collected the contiguous observation history.
                     continue
                 stores = []
                 if tactile_history_store is not None:
                     stores.append(
                         (
                             tactile_history_store,
-                            self.config.get_tactile_history_length(vlm=True),
+                            range(1 - self.config.get_tactile_history_length(vlm=True), 1),
                             "_vlm_history",
                         )
                     )
                 else:
-                    if self.config.use_fm_tactile_token:
+                    if self.config.has_fm_tactile_history:
                         stores.append(
-                            (self._tactile_history, self.config.get_tactile_history_length(), "_history")
+                            (self._tactile_history, self.config.fm_tactile_history_delta_indices, "_history")
                         )
                     if update_vlm_tactile_history and getattr(self.config, "use_vlm_tactile_token", False):
                         stores.append(
                             (
                                 self._vlm_tactile_history,
-                                self.config.get_tactile_history_length(vlm=True),
+                                range(1 - self.config.get_tactile_history_length(vlm=True), 1),
                                 "_vlm_history",
                             )
                         )
-                for store, length, suffix in stores:
-                    history = store.setdefault(current_key, deque(maxlen=length))
+                for store, offsets, suffix in stores:
+                    span = 1 - offsets.start
+                    history = store.setdefault(current_key, deque(maxlen=span))
                     history.append(value.detach())
-                    while len(history) < length:
+                    while len(history) < span:
                         history.appendleft(history[0])
-                    batch[f"{current_key}{suffix}"] = torch.stack(tuple(history), dim=1)
+                    batch[f"{current_key}{suffix}"] = torch.stack(tuple(history)[:: offsets.step], dim=1)
 
         return batch
 
     def enable_random_tactile_experiment(self) -> None:
         """Replace normalized tactile observations for a runtime-only ablation."""
-        if not self.config.use_fm_tactile_token:
-            raise ValueError("--exp-random-tactile requires use_fm_tactile_token=True")
+        if not self.config.has_fm_tactile_history:
+            raise ValueError(
+                "--exp-random-tactile requires use_fm_tactile_token=True or use_fm_tactile_kv_cache=True"
+            )
         self._exp_random_tactile = True
         self.model._exp_random_tactile = True
         self._random_tactile_generators = {}
@@ -795,7 +800,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
             raise ValueError("SmolVLA requires an action output feature.")
         if not self.config.use_tactile_reconstruction:
             losses = losses[:, :, : action_feature.shape[0]]
-        if self.config.use_fm_tactile_token:
+        if self.config.has_fm_tactile_history or getattr(self.config, "tactile_adarms_uses_ca0", False):
             diagnostics = getattr(self.model, "_last_tactile_training_errors", None)
             if diagnostics is not None:
                 valid = (
@@ -1010,16 +1015,19 @@ class SmolVLAPolicy(PreTrainedPolicy):
             self.config.use_noise_adarms
             or self.config.use_tactile_adarms
             or self.config.use_tactile_cross_attention
+            or self.config.use_fm_tactile_kv_cache
         ):
             # New zero-initialized modulation weights must train in full under PEFT.
             modules_to_save = [
                 name
                 for name, module in self.named_modules()
-                if isinstance(module, nn.Linear)
+                if isinstance(module, (nn.Linear, nn.RMSNorm))
                 and (
                     ".noise_adarms." in name
                     or ".tactile_adaln_zero." in name
                     or ".tactile_cross_" in name
+                    or ".tactile_kv_" in name
+                    or ".tactile_serial_" in name
                     or (self.config.use_noise_adarms and name in ("model.time_mlp_in", "model.time_mlp_out"))
                 )
             ]
@@ -1028,6 +1036,17 @@ class SmolVLAPolicy(PreTrainedPolicy):
                 name
                 for name, module in self.named_modules()
                 if isinstance(module, nn.Embedding) and name.endswith("tactile_finger_embedding")
+            )
+        if self.config.use_fm_tactile_patch_tokens:
+            target_modules = target_modules.replace("|tactile_encoder|", "|")
+            modules_to_save.extend(("model.tactile_encoder", "model.tactile_patch_position_embedding"))
+        if self.config.use_fm_tactile_global_token:
+            modules_to_save.append("model.tactile_global_encoder")
+        if self.config.use_fm_tactile_transformer:
+            modules_to_save.append("model.tactile_cls_token")
+            modules_to_save.extend(
+                f"model.vlm_with_expert.tactile_transformer_layers.{i}"
+                for i in range(self.config.fm_tactile_transformer_num_layers)
             )
         if self.config.use_tactile_hmm:
             modules_to_save.append("model.tactile_adarms")
@@ -1126,9 +1145,17 @@ class VLAFlowMatching(nn.Module):
             use_tactile_adarms=self.config.use_tactile_adarms,
             tactile_residual_delta=self.config.use_tactile_hmm,
             use_tactile_cross_attention=self.config.use_tactile_cross_attention,
+            use_fm_tactile_kv_cache=self.config.use_fm_tactile_kv_cache,
+            use_fm_tactile_kv_self_attention=self.config.use_fm_tactile_kv_self_attention,
+            use_fm_tactile_serial_attention=self.config.use_fm_tactile_serial_attention,
             use_tactile_self_attention=self.config.use_tactile_self_attention,
             fm_tactile_stop_gradient_to_vlm=self.config.fm_tactile_stop_gradient_to_vlm,
             use_modality_count_bias=self.config.use_modality_count_bias,
+            tactile_transformer_num_layers=(
+                config.fm_tactile_transformer_num_layers if config.use_fm_tactile_transformer else 0
+            ),
+            tactile_cls_reads_patches=config.fm_tactile_cls_attention == "cls_reads_patches",
+            tactile_cls_in_suffix=config.use_fm_tactile_cls_suffix,
         )
         # The pretrained SmolVLM loader uses bfloat16 weights by default, while
         # the action expert and auxiliary projections are initialized in float32.
@@ -1195,6 +1222,8 @@ class VLAFlowMatching(nn.Module):
             if self.config.use_observation_delay_token and self._delay_max > 0
             else None
         )
+        self.tactile_global_encoder: nn.Sequential | None = None
+        self.tactile_cls_token: nn.Embedding | None = None
         if self.config.use_tactile:
             # LazyLinear keeps the policy compatible with both the UniVTAC
             # marker layout (2 x 63 x 2 per hand) and flattened tactile arrays
@@ -1202,16 +1231,30 @@ class VLAFlowMatching(nn.Module):
             tactile_hidden = self.vlm_with_expert.expert_hidden_size
             self.tactile_encoder = (
                 nn.Sequential(
-                    nn.LazyLinear(tactile_hidden),
+                    nn.Linear(FM_TACTILE_PATCH_FEATURES, tactile_hidden)
+                    if config.use_fm_tactile_patch_tokens
+                    else nn.LazyLinear(tactile_hidden),
                     nn.SiLU(),
                     nn.Linear(tactile_hidden, tactile_hidden),
                 )
-                if not config.use_tactile_hmm or config.use_fm_tactile_token
+                if not config.use_tactile_hmm or config.has_fm_tactile_history
                 else None
             )
             self.tactile_finger_embedding = (
                 nn.Embedding(2, tactile_hidden) if self.config.use_tactile_finger_tokens else None
             )
+            if config.use_fm_tactile_patch_tokens:
+                self.tactile_patch_position_embedding = nn.Embedding(FM_TACTILE_PATCH_COUNT, tactile_hidden)
+                nn.init.normal_(self.tactile_patch_position_embedding.weight, std=0.02)
+            if config.use_fm_tactile_global_token:
+                self.tactile_global_encoder = nn.Sequential(
+                    nn.Linear(math.prod(FM_TACTILE_GRID_SHAPE) * 2 * 2, tactile_hidden),
+                    nn.SiLU(),
+                    nn.Linear(tactile_hidden, tactile_hidden),
+                )
+            if config.use_fm_tactile_transformer:
+                self.tactile_cls_token = nn.Embedding(1, tactile_hidden)
+                nn.init.normal_(self.tactile_cls_token.weight, std=0.02)
             if self.config.use_tactile_tcn:
                 width = self.vlm_with_expert.expert_hidden_size
                 self.tactile_token_tcn_in = nn.Linear(width, width)
@@ -1226,8 +1269,12 @@ class VLAFlowMatching(nn.Module):
             if config.use_tactile_hmm:
                 self.tactile_adarms = nn.Embedding(TACTILE_HMM_STATES, tactile_hidden)
             elif config.use_tactile_adarms:
+                condition_width = tactile_hidden
+                if config.fm_tactile_cls_injection == "adaln":
+                    stride = 5 if config.use_tactile_tcn else 1
+                    condition_width *= config.get_tactile_history_length() // stride
                 self.tactile_adarms = nn.Sequential(
-                    nn.Linear(tactile_hidden, tactile_hidden),
+                    nn.Linear(condition_width, tactile_hidden),
                     nn.SiLU(),
                     nn.Linear(tactile_hidden, tactile_hidden),
                 )
@@ -1351,8 +1398,8 @@ class VLAFlowMatching(nn.Module):
         """Predict [B, 1] strength from the newest final T, after any history tokens."""
         assert self.tactile_cfg_gate is not None
         end = -(action_count + 1 + int(self._use_tactile_summary()))
-        fingers = 2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1
-        tactile_hidden = suffix_out[:, end - fingers : end].detach().mean(1)
+        frame_size = self._fm_tactile_suffix_frame_size()
+        tactile_hidden = suffix_out[:, end - frame_size : end].detach().mean(1)
         logits = self.tactile_cfg_gate(tactile_hidden.to(self.tactile_cfg_gate[0].weight.dtype))
         return self.config.tactile_cfg_lambda_max * torch.sigmoid(logits.float())
 
@@ -1390,9 +1437,12 @@ class VLAFlowMatching(nn.Module):
         if self.config.observation_delay_max_chunks:
             delay = delay * self.config.streaming_chunk_size
         positions = delay[:, None].float() + torch.arange(action_count, device=delay.device).float()[None, :]
+        return self._fm_position_encoding(positions)
+
+    def _fm_position_encoding(self, positions: Tensor) -> Tensor:
         width = self.vlm_with_expert.expert_hidden_size
         frequencies = torch.exp(
-            -math.log(10_000.0) * torch.arange(0, width, 2, device=delay.device).float() / width
+            -math.log(10_000.0) * torch.arange(0, width, 2, device=positions.device).float() / width
         )
         angles = positions[..., None] * frequencies
         return torch.cat([angles.sin(), angles.cos()], dim=-1)[..., :width]
@@ -1470,7 +1520,7 @@ class VLAFlowMatching(nn.Module):
             if vlm and f"{key}_vlm_history" in batch:
                 history_key = f"{key}_vlm_history"
             use_history = (
-                self.config.use_fm_tactile_token
+                self.config.has_fm_tactile_history
                 or self.config.use_tactile_tcn
                 or getattr(self.config, "use_vlm_tactile_token", False)
             )
@@ -1506,6 +1556,21 @@ class VLAFlowMatching(nn.Module):
                         torch.arange(value.shape[0], device=value.device)[:, None],
                         indices.clamp(0, original_value.shape[1] - 1),
                     ]
+                elif self.config.has_fm_tactile_history and self.config.fm_tactile_token_history_stride > 1:
+                    offsets = self.config.fm_tactile_history_delta_indices
+                    dataset_offsets = self.config.tactile_history_delta_indices
+                    if not batch.get("_runtime_tactile_history", False) and original_value.shape[1] == len(
+                        dataset_offsets
+                    ):
+                        # Dataset tensors contain the union of FM and VLM frame offsets.
+                        indices = [dataset_offsets.index(offset) for offset in offsets]
+                        value = original_value[:, indices]
+                    else:
+                        # Runtime tensors contain every received frame in the history span.
+                        indices = (
+                            original_value.shape[1] - 1 + torch.tensor(list(offsets), device=value.device)
+                        )
+                        value = original_value.index_select(1, indices.clamp_min(0))
                 else:
                     value = original_value[:, -history_length:]
             if use_history and history_key is None:
@@ -1522,12 +1587,66 @@ class VLAFlowMatching(nn.Module):
         return values[0], values[1]
 
     def _tactile_marker_values(self, value: Tensor) -> Tensor:
-        """Convert preprocessed [baseline, current] coordinates to displacement."""
-        if not getattr(self.config, "use_tactile_delta", False):
+        """Select the configured representation from preprocessed marker coordinates."""
+        delta = getattr(self.config, "use_tactile_delta", False)
+        current_only = getattr(self.config, "use_tactile_current_only", False)
+        if not (delta or current_only):
             return value
         if value.ndim < 3 or value.shape[-3] != 2 or value.shape[-1] != 2:
-            raise ValueError("use_tactile_delta requires marker shape [..., 2, markers, 2]")
-        return value[..., 1, :, :] - value[..., 0, :, :]
+            raise ValueError(
+                "Delta and current-only tactile inputs require marker shape [..., 2, markers, 2]"
+            )
+        current = value[..., 1, :, :]
+        return current - value[..., 0, :, :] if delta else current
+
+    def _mirror_tactile_grid(self, left: Tensor, right: Tensor) -> Tensor:
+        """Pair marker values as [..., row, column, finger, xy] in the left finger's axes."""
+        if left.shape[-2:] != (math.prod(FM_TACTILE_GRID_SHAPE), 2) or left.shape != right.shape:
+            raise ValueError(
+                "use_tactile_mirror requires matching UniVTAC marker grids with 63 XY pairs per finger"
+            )
+        left_grid = left.unflatten(-2, FM_TACTILE_GRID_SHAPE)
+        right_grid = right.unflatten(-2, FM_TACTILE_GRID_SHAPE).flip(-2)
+        right_x, right_y = right_grid.unbind(-1)
+        # Displacements reflect about zero. Image-size coordinates reflect about x=0.5.
+        right_x = -right_x if self.config.use_tactile_delta else 1.0 - right_x
+        return torch.stack((left_grid, torch.stack((right_x, right_y), dim=-1)), dim=-2)
+
+    def _tactile_encoder_inputs(self, left: Tensor, right: Tensor) -> Tensor:
+        """Prepare [B, H, D] or [B, H, finger, D] inputs for the tactile MLP."""
+        left = self._tactile_marker_values(left)
+        right = self._tactile_marker_values(right)
+        if self.config.use_tactile_mirror:
+            grid = self._mirror_tactile_grid(left, right)
+            # Keep each finger's marker features contiguous when flattening for the MLP.
+            fingers = grid.movedim(-2, 2).flatten(3)
+            return fingers if self.config.use_tactile_finger_tokens else fingers.flatten(2)
+
+        left = left.flatten(2)
+        right = right.flatten(2)
+        if self.config.use_tactile_finger_tokens:
+            if left.shape != right.shape:
+                raise ValueError("Finger tokens require matching left/right marker widths")
+            return torch.stack((left, right), dim=2)
+        return torch.cat((left, right), dim=-1)
+
+    @staticmethod
+    def _fm_tactile_patches(grid: Tensor) -> Tensor:
+        """Extract row-major patches with interleaved left/right XY values at each marker."""
+        patches = [
+            grid[:, :, row : row + FM_TACTILE_PATCH_HEIGHT, col : col + FM_TACTILE_PATCH_WIDTH].flatten(2)
+            for row in FM_TACTILE_PATCH_ROW_STARTS
+            for col in FM_TACTILE_PATCH_COL_STARTS
+        ]
+        return torch.stack(patches, dim=2)
+
+    def _tactile_tokens_per_frame(self, *, vlm: bool = False) -> int:
+        if not vlm and getattr(self.config, "use_fm_tactile_patch_tokens", False):
+            has_global_token = (
+                self.config.use_fm_tactile_global_token or self.config.use_fm_tactile_transformer
+            )
+            return FM_TACTILE_PATCH_COUNT + int(has_global_token)
+        return 2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1
 
     def _tactile_marker_width(self) -> int:
         features = self.config.input_features or {}
@@ -1537,9 +1656,11 @@ class VLAFlowMatching(nn.Module):
             if key is None:
                 raise ValueError(f"Tactile prediction requires a resolved {side} tactile input feature")
             shape = features[key].shape
-            if self.config.use_tactile_delta:
+            if self.config.use_tactile_delta or self.config.use_tactile_current_only:
                 if len(shape) != 3 or shape[0] != 2 or shape[-1] != 2:
-                    raise ValueError("use_tactile_delta requires per-finger shape [2, markers, 2]")
+                    raise ValueError(
+                        "Delta and current-only tactile inputs require per-finger shape [2, markers, 2]"
+                    )
                 shape = shape[1:]
             width += math.prod(shape)
         return width
@@ -1549,7 +1670,7 @@ class VLAFlowMatching(nn.Module):
     ) -> tuple[dict[str, Tensor], Tensor, Tensor]:
         """Keep label frames out of both FM and VLM observation histories."""
         history = dict(batch)
-        targets = []
+        target_frames = []
         valid = []
         count = len(FM_TACTILE_SUMMARY_OFFSETS)
         window = len(self.config.tactile_observation_delta_indices)
@@ -1562,14 +1683,14 @@ class VLAFlowMatching(nn.Module):
                 )
             frames = batch[key]
             history[key] = frames[:, : 1 - count]
-            target = self._tactile_marker_values(frames[:, -count:].detach().float()).flatten(2)
-            targets.append(torch.cat([target[:, :1], target[:, 1:] - target[:, :1]], dim=1))
+            target_frames.append(frames[:, -count:].detach().float())
             pad_key = f"{key}_is_pad"
             padding = batch.get(pad_key)
             if padding is not None:
                 history[pad_key] = padding[:, : 1 - count]
                 valid.append(~padding[:, -count:])
-        target_chunk = torch.cat(targets, dim=-1)
+        target = self._tactile_encoder_inputs(*target_frames).flatten(2)
+        target_chunk = torch.cat([target[:, :1], target[:, 1:] - target[:, :1]], dim=1)
         valid_targets = (
             torch.stack(valid).all(dim=0)
             if valid
@@ -1577,13 +1698,13 @@ class VLAFlowMatching(nn.Module):
         )
         return history, target_chunk, valid_targets
 
-    def _encode_tactile_frames(self, batch, *, vlm: bool = False) -> Tensor:
+    def _encode_tactile_frames(self, batch, *, vlm: bool = False) -> Tensor | None:
         """Encode each tactile frame independently before temporal fusion."""
         enabled = (
             getattr(self.config, "use_vlm_tactile_token", False)
             if vlm
             else (
-                self.config.use_fm_tactile_token
+                self.config.has_fm_tactile_history
                 or (self.config.use_tactile_adarms and not self.config.use_tactile_hmm)
             )
         )
@@ -1593,13 +1714,15 @@ class VLAFlowMatching(nn.Module):
         if encoder is None:
             raise RuntimeError("Tactile encoder was not initialized")
         left, right = self._tactile_frame_values(batch, vlm=vlm)
-        batch_size, history = left.shape[:2]
-        fingers = [self._tactile_marker_values(value).flatten(start_dim=2) for value in (left, right)]
-        split = getattr(self.config, "use_tactile_finger_tokens", False)
-        if split and fingers[0].shape != fingers[1].shape:
-            raise ValueError("Finger tokens require matching left/right marker widths")
-        frame_tactile = torch.stack(fingers, dim=2) if split else torch.cat(fingers, dim=-1)
-        flattened = frame_tactile.reshape(batch_size * history * (2 if split else 1), -1)
+        grid = None
+        if not vlm and self.config.use_fm_tactile_patch_tokens:
+            grid = self._mirror_tactile_grid(
+                self._tactile_marker_values(left), self._tactile_marker_values(right)
+            )
+            frame_tactile = self._fm_tactile_patches(grid)
+        else:
+            frame_tactile = self._tactile_encoder_inputs(left, right)
+        flattened = frame_tactile.reshape(-1, frame_tactile.shape[-1])
         first_layer = encoder[0]
         expected_width = getattr(first_layer, "in_features", None)
         if expected_width not in (None, 0, flattened.shape[-1]):
@@ -1608,9 +1731,15 @@ class VLAFlowMatching(nn.Module):
                 f"expected {expected_width}, frame width {flattened.shape[-1]}"
             )
         encoded = encoder(flattened.to(first_layer.weight.dtype))
-        return (
-            encoded.reshape(batch_size, history, 2, -1) if split else encoded.reshape(batch_size, history, -1)
-        )
+        encoded = encoded.reshape(*frame_tactile.shape[:-1], -1)
+        if grid is not None and self.tactile_global_encoder is not None:
+            # Match the full-frame MLP input order: all left values, then all right values.
+            global_input = grid.movedim(-2, 2).flatten(2)
+            global_token = self.tactile_global_encoder(
+                global_input.to(self.tactile_global_encoder[0].weight.dtype)
+            )
+            encoded = torch.cat((global_token.unsqueeze(2), encoded), dim=2)
+        return encoded
 
     def _encode_tactile(self, batch, *, vlm: bool = False):
         """Encode tactile history into an FM-width block, or one TCN-fused token.
@@ -1623,11 +1752,11 @@ class VLAFlowMatching(nn.Module):
         if frames is None:
             return None
         prefix = "vlm_" if vlm else ""
-        split = getattr(self.config, "use_tactile_finger_tokens", False)
-        if split:
-            batch_size, history, _, width = frames.shape
-            # Each finger is a separate batch item for temporal convolution.
-            frames = frames.permute(0, 2, 1, 3).reshape(batch_size * 2, history, width)
+        grouped_tokens = frames.ndim == 4
+        if grouped_tokens:
+            batch_size, history, tokens_per_frame, width = frames.shape
+            # Each token within a frame has its own temporal sequence.
+            frames = frames.transpose(1, 2).reshape(batch_size * tokens_per_frame, history, width)
         tcn_in = getattr(self, f"{prefix}tactile_token_tcn_in", None)
         if self.config.use_tactile_tcn and tcn_in is not None:
             x = F.gelu(tcn_in(frames))
@@ -1638,20 +1767,122 @@ class VLAFlowMatching(nn.Module):
                 x + getattr(self, f"{prefix}tactile_token_tcn_2")(self._causal_conv_inputs(x, dilation=1))
             )
             frames = getattr(self, f"{prefix}tactile_token_out")(x[:, 4::5, :])
-        if split:
-            frames = frames.reshape(batch_size, 2, -1, width).permute(0, 2, 1, 3)
-            embedding = getattr(self, f"{prefix}tactile_finger_embedding")
-            frames = frames + embedding.weight[None, None].to(frames.dtype)
-            return frames.reshape(batch_size, -1, width)  # L_old,R_old,...,L_current,R_current
+        if grouped_tokens:
+            frames = frames.reshape(batch_size, tokens_per_frame, -1, width).transpose(1, 2)
+            if not vlm and self.config.use_fm_tactile_patch_tokens:
+                positions = self.tactile_patch_position_embedding.weight
+                if self.config.use_fm_tactile_global_token:
+                    positions = F.pad(positions, (0, 0, 1, 0))
+            else:
+                positions = getattr(self, f"{prefix}tactile_finger_embedding").weight
+            frames = frames + positions[None, None].to(frames.dtype)
+            if not vlm and self.tactile_cls_token is not None:
+                cls = self.tactile_cls_token.weight.to(frames.dtype).expand(*frames.shape[:2], 1, width)
+                frames = torch.cat((cls, frames), dim=2)
+                frames = self.vlm_with_expert.fuse_tactile_tokens(frames.flatten(0, 1)).reshape_as(frames)
+            return frames.flatten(1, 2)
         return frames
 
+    def _fm_tactile_suffix_embedding(self, embedding: Tensor | None) -> Tensor | None:
+        if embedding is None:
+            return None
+        if getattr(self.config, "use_fm_tactile_cls_suffix", False):
+            return embedding[:, :: self._tactile_tokens_per_frame()]
+        if not self.config.use_fm_tactile_token:
+            return None
+        if getattr(self.config, "fm_tactile_cls_injection", "joint_kv") != "joint_kv":
+            return embedding.unflatten(1, (-1, self._tactile_tokens_per_frame()))[:, :, 1:].flatten(1, 2)
+        return embedding
+
+    def _fm_tactile_suffix_frame_size(self) -> int:
+        route = getattr(self.config, "fm_tactile_cls_injection", "joint_kv")
+        if route == "token":
+            return 1
+        if route in ("cross_attention", "adaln"):
+            return FM_TACTILE_PATCH_COUNT
+        return self._tactile_tokens_per_frame()
+
     def _tactile_token_count(self, embedding: Tensor | None) -> int:
-        if embedding is None or not self.config.use_fm_tactile_token:
+        if embedding is None or not (
+            self.config.use_fm_tactile_token or getattr(self.config, "use_fm_tactile_cls_suffix", False)
+        ):
             return 0
         return embedding.shape[1] if embedding.ndim == 3 else 1
 
     def _use_tactile_ca0(self) -> bool:
+        if getattr(self.config, "use_fm_tactile_cls_suffix", False):
+            return self.config.fm_tactile_kv_uses_ca0
         return getattr(self.config, "use_tactile_ca0", True)
+
+    def _fm_tactile_suffix_all_actions(self) -> bool:
+        if getattr(self.config, "use_fm_tactile_cls_suffix", False):
+            return self.config.fm_tactile_kv_scope == "all_actions"
+        return getattr(self.config, "fm_tactile_all_actions", False)
+
+    def _has_tactile_ca0(self, tactile_count: int, tactile_condition: Tensor | None) -> bool:
+        return (
+            getattr(self.config, "fm_tactile_kv_uses_ca0", False)
+            or bool(tactile_count and self._use_tactile_ca0())
+            or (tactile_condition is not None and getattr(self.config, "tactile_adarms_uses_ca0", False))
+        )
+
+    def _prepare_tactile_kv(
+        self,
+        embedding: Tensor | None,
+        suffix_position_ids: Tensor,
+        action_count: int,
+        cache: TactileKVCache | None = None,
+        *,
+        suffix_tactile_count: int = 0,
+    ) -> tuple[TactileKVCache | None, Tensor | None]:
+        if not getattr(self.config, "use_fm_tactile_kv_cache", False):
+            return None, None
+        if embedding is None:
+            raise ValueError("FM tactile K/V cache requires a tactile observation")
+
+        if cache is None:
+            cache = {}
+        if not cache:
+            cls_count = suffix_tactile_count if self.config.use_fm_tactile_cls_suffix else 0
+            cross_positions = cross_attention_position_ids(
+                suffix_position_ids, cls_start=self._delay_token_count(action_count), cls_count=cls_count
+            )
+            tokens = embedding if embedding.ndim == 3 else embedding[:, None, :]
+            stride = (5 if self.config.use_tactile_tcn else 1) * self.config.fm_tactile_token_history_stride
+            frame_size = self._tactile_tokens_per_frame()
+            frames = torch.arange(tokens.shape[1], device=tokens.device) // frame_size
+            offsets = (frames - frames[-1]) * stride
+            project_options = {}
+            if self.config.fm_tactile_cls_injection != "joint_kv":
+                # Keep chronological patches first so CLS can be excluded by layer.
+                grouped = tokens.unflatten(1, (-1, frame_size))
+                tokens = grouped[:, :, 1:].flatten(1, 2)
+                frame_offsets = offsets[::frame_size]
+                offsets = frame_offsets.repeat_interleave(frame_size - 1)
+                if self.config.fm_tactile_cls_injection == "cross_attention":
+                    tokens = torch.cat((tokens, grouped[:, :, 0]), dim=1)
+                    offsets = torch.cat((offsets, frame_offsets))
+                    if not self.config.use_fm_tactile_cls_kv_self_attention:
+                        project_options["cross_only_token_count"] = grouped.shape[1]
+            cache.update(
+                self.vlm_with_expert.project_tactile_kv(
+                    tokens,
+                    cross_position_ids=cross_positions[:, -action_count, None] + offsets,
+                    self_position_ids=suffix_position_ids[:, -action_count, None] + offsets,
+                    **project_options,
+                )
+            )
+
+        receivers = torch.zeros_like(suffix_position_ids[0], dtype=torch.bool)
+        action_start = receivers.shape[0] - action_count
+        scope = self.config.fm_tactile_kv_scope
+        if scope == "ca0":
+            receivers[action_start - 1] = True
+        elif scope == "first_chunk":
+            receivers[action_start : action_start + self.config.streaming_chunk_size] = True
+        else:
+            receivers[action_start:] = True
+        return cache, receivers
 
     def _use_tactile_summary(self) -> bool:
         return getattr(self.config, "use_fm_tactile_summary_token", False)
@@ -1663,37 +1894,63 @@ class VLAFlowMatching(nn.Module):
         count = self.config.get_tactile_history_length(vlm=True)
         if self.config.use_tactile_tcn:
             count //= 5
-        if getattr(self.config, "use_tactile_finger_tokens", False):
-            count *= 2
+        count *= self._tactile_tokens_per_frame(vlm=True)
         positions = torch.arange(pad_masks.shape[1], device=pad_masks.device)[None, :]
         end = torch.where(pad_masks, positions + 1, 0).amax(-1, keepdim=True)
         return pad_masks & (positions >= end - count) & (positions < end)
 
-    def _tactile_position_ids(self, positions: Tensor, tactile_mask: Tensor) -> Tensor:
-        """Preserve summary endpoints 4,9,... and give finger pairs the same time."""
-        fingers = 2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1
+    def _tactile_position_ids(
+        self, positions: Tensor, tactile_mask: Tensor, *, tokens_per_frame: int, frame_interval: int = 1
+    ) -> Tensor:
+        """Preserve TCN summary endpoints and share one position across each frame."""
         stride = 5 if getattr(self.config, "use_tactile_tcn", False) else 1
         ordinal = tactile_mask.long().cumsum(-1) - 1
-        extra = torch.where(ordinal % fingers == 0, stride - 1, -1)
+        starts_frame = ordinal % tokens_per_frame == 0
+        extra = torch.where(starts_frame, stride - 1, -1)
+        if frame_interval > 1:
+            extra = extra + (starts_frame & (ordinal > 0)) * (frame_interval - 1) * stride
         return positions + (extra * tactile_mask).cumsum(-1)
 
     def _fm_tactile_position_ids(
-        self, positions: Tensor, tactile_mask: Tensor, tactile_start: int, tactile_count: int
+        self, positions: Tensor, tactile_mask: Tensor, tactile_start: int, tactile_count: int, has_ca0: bool
     ) -> Tensor:
-        positions = self._tactile_position_ids(positions, tactile_mask)
-        if tactile_count:
-            end = tactile_start + tactile_count
-            if self._use_tactile_summary():
-                # S shares the latest tactile frame's position.
-                positions[:, end:] -= 1
-                end += 1
-            if self._use_tactile_ca0():
-                positions[:, end + 1 :] -= 1
+        end = tactile_start + tactile_count
+        frame_interval = getattr(self.config, "fm_tactile_token_history_stride", 1)
+        if tactile_count and getattr(self.config, "use_fm_tactile_cls_suffix", False):
+            positions[:, end:] -= tactile_count
+            stride = (5 if self.config.use_tactile_tcn else 1) * frame_interval
+            offsets = torch.arange(1 - tactile_count, 1, device=positions.device) * stride
+            positions[:, tactile_start:end] = positions[:, end : end + 1] + offsets
+        else:
+            positions = self._tactile_position_ids(
+                positions,
+                tactile_mask,
+                tokens_per_frame=self._fm_tactile_suffix_frame_size(),
+                frame_interval=frame_interval,
+            )
+        if tactile_count and self._use_tactile_summary():
+            # S shares the latest tactile frame's position.
+            positions[:, end:] -= 1
+            end += 1
+        if has_ca0:
+            positions[:, end + 1 :] -= 1
         return positions
 
-    def _encode_tactile_adarms(self, batch: dict[str, Tensor]) -> Tensor | None:
+    def _encode_tactile_adarms(
+        self, batch: dict[str, Tensor] | None, tactile_embedding: Tensor | None = None
+    ) -> Tensor | None:
         """Project the current frame for per-layer tactile AdaLN-Zero conditioning."""
-        if self.tactile_adarms is None:
+        if getattr(self, "tactile_adarms", None) is None:
+            return None
+        if self.config.fm_tactile_cls_injection == "adaln":
+            if tactile_embedding is None:
+                if batch is None:
+                    return None
+                tactile_embedding = self._encode_tactile(batch)
+            assert tactile_embedding is not None
+            cls = tactile_embedding[:, :: self._tactile_tokens_per_frame()].flatten(1)
+            return self.tactile_adarms(cls.to(self.tactile_adarms[0].weight.dtype))
+        if batch is None:
             return None
         if self.config.use_tactile_hmm:
             if TACTILE_HMM_STATE not in batch:
@@ -1706,6 +1963,41 @@ class VLAFlowMatching(nn.Module):
         if current.ndim == 3:
             current = current.mean(1)
         return self.tactile_adarms(current)
+
+    def _tactile_adarms_condition(
+        self, condition: Tensor | None, suffix_length: int, action_count: int
+    ) -> Tensor | None:
+        """Add fixed position features to a shared tactile condition when enabled."""
+        if (
+            condition is None
+            or condition.ndim != 2
+            or not getattr(self.config, "tactile_adarms_per_token", False)
+        ):
+            return condition
+
+        # Anchor slots at A0 so the real-action positions are independent of the
+        # VLM prefix, tactile history, and any CA0 or delay tokens.
+        positions = torch.arange(action_count - suffix_length, action_count, device=condition.device).float()
+        return condition[:, None, :] + self._fm_position_encoding(positions).to(condition.dtype)
+
+    def _tactile_adarms_mask(
+        self, condition: Tensor | None, suffix_pad_masks: Tensor, action_count: int
+    ) -> Tensor | None:
+        target = getattr(self.config, "tactile_adarms_target", "all_tokens")
+        if condition is None or target == "all_tokens":
+            return None
+
+        length = suffix_pad_masks.shape[1]
+        action_start = length - action_count
+        mask = torch.zeros(length, dtype=torch.bool, device=suffix_pad_masks.device)
+        if target == "ca0":
+            mask[action_start - 1] = True
+        elif target == "first_chunk":
+            stop = action_start + min(self.config.streaming_chunk_size, action_count)
+            mask[action_start:stop] = True
+        else:
+            mask[action_start:] = True
+        return mask[None, :, None]
 
     def _action_att_masks(self, batch_size: int, device, dtype):
         """Return action block boundaries for the requested streaming mode."""
@@ -1784,6 +2076,16 @@ class VLAFlowMatching(nn.Module):
         return bias
 
     @staticmethod
+    def _isolate_ca0(attention_mask: Tensor, action0_index: int, query_offset: int = 0) -> None:
+        """Give CA0 A0's context with its own self key and hide CA0 from every other token."""
+        ca0_index = action0_index - 1
+        ca0_query = ca0_index - query_offset
+        attention_mask[:, :, ca0_index] = False
+        attention_mask[:, ca0_query, :] = attention_mask[:, action0_index - query_offset, :]
+        attention_mask[:, ca0_query, ca0_index] = attention_mask[:, ca0_query, action0_index]
+        attention_mask[:, ca0_query, action0_index] = False
+
+    @staticmethod
     def _apply_tactile_token_mask(
         attention_mask: Tensor,
         *,
@@ -1797,6 +2099,7 @@ class VLAFlowMatching(nn.Module):
         read_vlm_tactile: bool = True,
         tactile_frame_size: int = 1,
         use_ca0: bool = True,
+        ca0_reads_tactile: bool = True,
         tactile_action_count: int = 1,
         prefix_tactile_mask: Tensor | None = None,
         has_summary: bool = False,
@@ -1823,13 +2126,9 @@ class VLAFlowMatching(nn.Module):
             raise ValueError("attention mask query rows do not cover the tactile-token suffix")
 
         masked = attention_mask.clone()
-        # Hide tactile and CA0 keys globally; real action keys (including A0)
-        # retain the configured streaming visibility.
+        # Hide tactile keys globally before adding the permitted reads.
         masked[:, :, tactile_index:copy_action_index] = False
-        if use_ca0:
-            masked[:, :, copy_action_index] = False
         tactile_prefix = masked[:, tactile_query_index:copy_query_index, :prefix_len].clone()
-        action0_context = masked[:, action0_query_index, :].clone()
 
         # T and S can read the prefix. T keeps its existing history mask and cannot read S.
         history_query_end = tactile_query_index + tactile_token_count
@@ -1850,14 +2149,7 @@ class VLAFlowMatching(nn.Module):
             masked[:, history_query_end, tactile_index:copy_action_index] = True
         readable_tactile_start = history_end if has_summary and summary_only else tactile_index
 
-        # CA0 inherits A0's prefix, delay and other-action visibility. Replace
-        # the A0 self key with its own key to keep the pair mutually masked.
-        if use_ca0:
-            masked[:, copy_query_index, :] = action0_context
-            masked[:, copy_query_index, action0_index] = False
-            masked[:, copy_query_index, copy_action_index] = action0_context[:, action0_index]
-            masked[:, copy_query_index, readable_tactile_start:copy_action_index] = True
-        else:
+        if not (use_ca0 and ca0_reads_tactile):
             heads = slice(action0_query_index, action0_query_index + min(tactile_action_count, action_count))
             masked[:, heads, readable_tactile_start:copy_action_index] = True
             if prefix_tactile_mask is not None:
@@ -1865,6 +2157,9 @@ class VLAFlowMatching(nn.Module):
         if all_actions:
             actions = slice(action0_query_index, action0_query_index + action_count)
             masked[:, actions, readable_tactile_start:copy_action_index] = True
+        if use_ca0:
+            VLAFlowMatching._isolate_ca0(masked, action0_index, query_offset)
+            masked[:, copy_query_index, readable_tactile_start:copy_action_index] = ca0_reads_tactile
         return masked
 
     @staticmethod
@@ -2083,7 +2378,7 @@ class VLAFlowMatching(nn.Module):
         tactile_keys = tactile[:, None, :]
         internal = tactile_rows & tactile_keys
         if self.config.use_tactile_causal_attention:
-            group_size = 2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1
+            group_size = self._tactile_tokens_per_frame(vlm=True)
             times = (tactile.long().cumsum(-1) - 1) // group_size
             internal = internal & (times[:, None, :] <= times[:, :, None])
         reads = internal
@@ -2111,6 +2406,8 @@ class VLAFlowMatching(nn.Module):
         observation_delay_chunks=None,
         observation_delay_tokens=None,
         tactile_embedding=None,
+        *,
+        has_ca0: bool | None = None,
     ):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
         embs = []
@@ -2172,7 +2469,9 @@ class VLAFlowMatching(nn.Module):
         # The tactile suffix is ``T0..T(H-1), [S], [CA0], A0, A1, ...``. CA0 is a
         # copy of A0 with the same noisy input and timestep condition. Its
         # attention row is configured alongside the other tactile receivers.
-        use_fm_tactile_token = tactile_embedding is not None and self.config.use_fm_tactile_token
+        tactile_count = self._tactile_token_count(tactile_embedding)
+        if has_ca0 is None:
+            has_ca0 = self._has_tactile_ca0(tactile_count, None)
         use_delay_token = self.observation_delay_token_embedding is not None
         action_tokens = action_time_emb
         action_att_masks = self._action_att_masks(bsize, device, torch.bool)
@@ -2189,7 +2488,7 @@ class VLAFlowMatching(nn.Module):
             embs.append(delay_token)
             pad_masks.append(torch.ones(bsize, count, dtype=torch.bool, device=device))
             att_masks += [1] + [0] * (count - 1)
-        if use_fm_tactile_token:
+        if tactile_count:
             tactile_token = (
                 tactile_embedding[:, None, :] if tactile_embedding.ndim == 2 else tactile_embedding
             ).to(dtype=action_time_emb.dtype)
@@ -2199,28 +2498,15 @@ class VLAFlowMatching(nn.Module):
                 summary = self.tactile_summary_token(summary_ids).to(dtype=action_time_emb.dtype)
                 tactile_token = torch.cat([tactile_token, summary], dim=1)
             tactile_count = tactile_token.shape[1]
-            if self._use_tactile_ca0():
-                conditioned_copy = action_time_emb[:, :1]
-                action_tokens = torch.cat([conditioned_copy, action_time_emb], dim=1)
-            embs.extend([tactile_token, action_tokens])
-            pad_masks.extend(
-                [
-                    torch.ones(bsize, tactile_count, dtype=torch.bool, device=device),
-                    torch.ones(bsize, action_tokens.shape[1], dtype=torch.bool, device=device),
-                ]
-            )
-            # The tactile mask below replaces CA0's row with A0's context,
-            # swapping the self key and adding T. Real action blocks stay intact.
-            att_masks += (
-                [1]
-                + [0] * (tactile_count - 1)
-                + ([1] if self._use_tactile_ca0() else [])
-                + action_att_masks[0].tolist()
-            )
-        else:
-            embs.append(action_tokens)
-            pad_masks.append(torch.ones(bsize, action_tokens.shape[1], dtype=torch.bool, device=device))
-            att_masks += action_att_masks[0].tolist()
+            embs.append(tactile_token)
+            pad_masks.append(torch.ones(bsize, tactile_count, dtype=torch.bool, device=device))
+            att_masks += [1] + [0] * (tactile_count - 1)
+        if has_ca0:
+            action_tokens = torch.cat([action_time_emb[:, :1], action_time_emb], dim=1)
+            att_masks.append(1)
+        embs.append(action_tokens)
+        pad_masks.append(torch.ones(bsize, action_tokens.shape[1], dtype=torch.bool, device=device))
+        att_masks += action_att_masks[0].tolist()
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks = torch.tensor(att_masks, dtype=torch.bool, device=device)[None, :].expand(bsize, -1)
@@ -2253,7 +2539,12 @@ class VLAFlowMatching(nn.Module):
         )
 
     def _noise_condition(
-        self, timestep: Tensor, action_count: int, *, tactile_token: bool | int = False
+        self,
+        timestep: Tensor,
+        action_count: int,
+        *,
+        tactile_token: bool | int = False,
+        has_ca0: bool | None = None,
     ) -> Tensor | None:
         """Keep token-wise flow times aligned with the complete FM suffix."""
         if not getattr(self.config, "use_noise_adarms", False):
@@ -2282,7 +2573,9 @@ class VLAFlowMatching(nn.Module):
         if static_count:
             clean = encode(torch.zeros(timestep.shape[0], device=timestep.device, dtype=timestep.dtype))
             conditions.append(clean[:, None, :].expand(-1, static_count, -1))
-        if tactile_token and self._use_tactile_ca0():
+        if has_ca0 is None:
+            has_ca0 = self._has_tactile_ca0(int(tactile_token), None)
+        if has_ca0:
             conditions.append(encoded[:, :1])
         return torch.cat([*conditions, encoded], dim=1)
 
@@ -2312,6 +2605,7 @@ class VLAFlowMatching(nn.Module):
         *,
         action_count: int | None = None,
         tactile_token: bool | int = False,
+        has_ca0: bool | None = None,
     ) -> Tensor | None:
         """Encode the current delay for adaptive norms, independently of prefix KV."""
         if self.observation_delay_adarms is None:
@@ -2330,10 +2624,11 @@ class VLAFlowMatching(nn.Module):
             conditions = []
             if self.observation_delay_token_embedding is not None:
                 conditions.append(encoded)
-            if tactile_token:
-                conditions.append(
-                    encoded[:, :1].expand(-1, int(tactile_token) + int(self._use_tactile_ca0()), -1)
-                )
+            if has_ca0 is None:
+                has_ca0 = self._has_tactile_ca0(int(tactile_token), None)
+            extra_tokens = int(tactile_token) + int(has_ca0)
+            if extra_tokens:
+                conditions.append(encoded[:, :1].expand(-1, extra_tokens, -1))
             return torch.cat([*conditions, encoded], dim=1)
         return self.observation_delay_adarms((delay.to(dtype=dtype) / max(self._delay_max, 1)).unsqueeze(-1))
 
@@ -2364,21 +2659,11 @@ class VLAFlowMatching(nn.Module):
             with torch.no_grad():
                 tactile_embedding = self._encode_tactile(tactile_batch)
                 if tactile_embedding.ndim == 3:
-                    tactile_embedding = (
-                        tactile_embedding[:, -2:]
-                        if self.config.use_tactile_finger_tokens
-                        else tactile_embedding[:, -1]
-                    )
+                    tactile_embedding = tactile_embedding[:, -self._tactile_tokens_per_frame() :]
+                    if not self.config.use_tactile_finger_tokens:
+                        tactile_embedding = tactile_embedding.mean(1)
                 left, right = self._tactile_frame_values(tactile_batch)
-                target = torch.cat(
-                    [
-                        self._tactile_marker_values(left[:, -1]).flatten(1),
-                        self._tactile_marker_values(right[:, -1]).flatten(1),
-                    ],
-                    dim=-1,
-                )
-                if self.config.use_tactile_finger_tokens:
-                    target = target.reshape(target.shape[0], 2, -1)
+                target = self._tactile_encoder_inputs(left[:, -1:], right[:, -1:])[:, 0]
             prediction = self.tactile_reconstruction(
                 tactile_embedding.detach().to(self.tactile_reconstruction[0].weight.dtype)
             )
@@ -2420,17 +2705,17 @@ class VLAFlowMatching(nn.Module):
         tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
         if self.config.use_tactile_cfg_gate and tactile_embedding is None:
             raise ValueError("Tactile CFG gate training requires a tactile observation")
-        tactile_condition = (
-            self._encode_tactile_adarms(tactile_batch)
-            if tactile_batch is not None and self.tactile_adarms is not None
-            else None
-        )
+        tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
+        suffix_tactile = self._fm_tactile_suffix_embedding(tactile_embedding)
+        tactile_count = self._tactile_token_count(suffix_tactile)
+        has_ca0 = self._has_tactile_ca0(tactile_count, tactile_condition)
         suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
             x_t,
             model_time,
             observation_delay_chunks=observation_delay_chunks,
             observation_delay_tokens=observation_delay_tokens,
-            tactile_embedding=tactile_embedding,
+            tactile_embedding=suffix_tactile,
+            has_ca0=has_ca0,
         )
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
@@ -2439,7 +2724,6 @@ class VLAFlowMatching(nn.Module):
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         att_2d_masks = self._apply_vlm_tactile_prefix_mask(att_2d_masks, prefix_pad_masks, prefix_att_masks)
         delay_token_count = self._delay_token_count(actions.shape[1])
-        tactile_count = self._tactile_token_count(tactile_embedding)
         has_summary = bool(tactile_count and self._use_tactile_summary())
         tactile_block_count = tactile_count + int(has_summary)
         if self.observation_delay_token_embedding is not None:
@@ -2447,28 +2731,30 @@ class VLAFlowMatching(nn.Module):
                 att_2d_masks,
                 prefix_len=prefix_pad_masks.shape[1],
                 action_count=self.config.chunk_size,
-                action_start_offset=delay_token_count
-                + (tactile_block_count + int(self._use_tactile_ca0()) if tactile_count else 0),
+                action_start_offset=delay_token_count + tactile_block_count + int(has_ca0),
                 delay_token_count=delay_token_count,
             )
-        if tactile_embedding is not None and self.config.use_fm_tactile_token:
+        if tactile_count:
             att_2d_masks = self._apply_tactile_token_mask(
                 att_2d_masks,
                 prefix_len=prefix_pad_masks.shape[1],
                 action_count=self.config.chunk_size,
                 delay_token=delay_token_count,
                 tactile_token_count=tactile_count,
-                tactile_frame_size=2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1,
+                tactile_frame_size=self._fm_tactile_suffix_frame_size(),
                 causal=getattr(self.config, "use_tactile_causal_attention", False),
                 read_prefix=not getattr(self.config, "tactile_no_vlm_attention", False),
                 read_vlm_tactile=getattr(self.config, "fm_tactile_reads_vlm_tactile", True),
-                use_ca0=self._use_tactile_ca0(),
+                use_ca0=has_ca0,
+                ca0_reads_tactile=self._use_tactile_ca0(),
                 tactile_action_count=getattr(self.config, "streaming_chunk_size", self.config.chunk_size),
                 prefix_tactile_mask=prefix_att_masks == 2,
                 has_summary=has_summary,
                 summary_only=getattr(self.config, "fm_tactile_summary_only", True),
-                all_actions=getattr(self.config, "fm_tactile_all_actions", False),
+                all_actions=self._fm_tactile_suffix_all_actions(),
             )
+        elif has_ca0:
+            self._isolate_ca0(att_2d_masks, pad_masks.shape[1] - actions.shape[1])
         attention_bias = None
         if self.training and self.config.streaming and self.config.streaming_attention_mode == "random_gate":
             attention_log_gates = self._random_attention_log_gates(
@@ -2482,16 +2768,27 @@ class VLAFlowMatching(nn.Module):
                 action_query_start=action_start,
                 action_key_start=action_start,
                 action_count=self.config.chunk_size,
-                include_ca0=bool(tactile_count and self._use_tactile_ca0()),
+                include_ca0=has_ca0,
             )
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         position_tactile_mask = torch.zeros_like(pad_masks)
-        position_tactile_mask[:, : prefix_pad_masks.shape[1]] = prefix_att_masks == 2
         tactile_start = prefix_pad_masks.shape[1] + delay_token_count
+        if self.config.use_vlm_tactile_token:
+            position_tactile_mask[:, : prefix_pad_masks.shape[1]] = prefix_att_masks == 2
+            position_ids = self._tactile_position_ids(
+                position_ids, position_tactile_mask, tokens_per_frame=self._tactile_tokens_per_frame(vlm=True)
+            )
+            position_tactile_mask.zero_()
         if tactile_count:
             position_tactile_mask[:, tactile_start : tactile_start + tactile_count] = True
         position_ids = self._fm_tactile_position_ids(
-            position_ids, position_tactile_mask, tactile_start, tactile_count
+            position_ids, position_tactile_mask, tactile_start, tactile_count, has_ca0
+        )
+        tactile_kv_cache, tactile_kv_receivers = self._prepare_tactile_kv(
+            tactile_embedding,
+            position_ids[:, prefix_pad_masks.shape[1] :],
+            actions.shape[1],
+            suffix_tactile_count=tactile_count,
         )
         (_, suffix_out), _ = self.vlm_with_expert.forward(
             attention_mask=att_2d_masks,
@@ -2501,13 +2798,21 @@ class VLAFlowMatching(nn.Module):
             auxiliary_token_count=delay_token_count + tactile_block_count,
             tactile_token_index=delay_token_count if tactile_count else None,
             tactile_token_count=tactile_block_count,
-            tactile_condition=tactile_condition,
+            tactile_kv_cache=tactile_kv_cache,
+            tactile_kv_receivers=tactile_kv_receivers,
+            tactile_condition=self._tactile_adarms_condition(
+                tactile_condition, suffix_pad_masks.shape[1], actions.shape[1]
+            ),
+            tactile_modulation_mask=self._tactile_adarms_mask(
+                tactile_condition, suffix_pad_masks, actions.shape[1]
+            ),
             use_cache=False,
             attention_bias=attention_bias,
             noise_condition=self._noise_condition(
                 model_time,
                 actions.shape[1],
                 tactile_token=tactile_block_count,
+                has_ca0=has_ca0,
             ),
             delay_modulation_mask=self._observation_delay_modulation_mask(
                 actions.shape[0], actions.device, observation_delay_chunks, observation_delay_tokens
@@ -2519,6 +2824,7 @@ class VLAFlowMatching(nn.Module):
                 observation_delay_tokens,
                 action_count=actions.shape[1],
                 tactile_token=tactile_block_count,
+                has_ca0=has_ca0,
             ),
         )
         if self.config.use_tactile_cfg_gate:
@@ -2529,11 +2835,7 @@ class VLAFlowMatching(nn.Module):
             fused = raw + strength * (tactile - raw)
             self._record_tactile_training_errors(raw, tactile, u_t[:, 0], fused)
             return F.mse_loss(fused, u_t[:, 0], reduction="none")[:, None, :]
-        copy_out = (
-            suffix_out[:, -(self.config.chunk_size + 1)]
-            if tactile_embedding is not None and self.config.use_fm_tactile_token and self._use_tactile_ca0()
-            else None
-        )
+        copy_out = suffix_out[:, -(self.config.chunk_size + 1)] if has_ca0 else None
         summary_hidden = suffix_out[:, delay_token_count + tactile_count] if has_summary else None
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         # Original openpi code, upcast attention output
@@ -2542,8 +2844,7 @@ class VLAFlowMatching(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         if copy_out is not None:
             copy_v_t = self.action_out_proj(copy_out.to(dtype=torch.float32))
-            if self.config.use_fm_tactile_token:
-                self._record_tactile_training_errors(v_t[:, 0], copy_v_t, u_t[:, 0])
+            self._record_tactile_training_errors(v_t[:, 0], copy_v_t, u_t[:, 0])
             copy_loss = F.mse_loss(copy_v_t, u_t[:, 0], reduction="none")
             losses[:, 0] = 0.5 * (losses[:, 0] + copy_loss)
         if self.tactile_summary_decoder is not None:
@@ -2584,7 +2885,9 @@ class VLAFlowMatching(nn.Module):
             prefix_att_2d_masks, prefix_pad_masks, prefix_att_masks
         )
         prefix_position_ids = self._tactile_position_ids(
-            torch.cumsum(prefix_pad_masks, dim=1) - 1, prefix_att_masks == 2
+            torch.cumsum(prefix_pad_masks, dim=1) - 1,
+            prefix_att_masks == 2,
+            tokens_per_frame=self._tactile_tokens_per_frame(vlm=True),
         )
         _, past_key_values = self.vlm_with_expert.forward(
             attention_mask=prefix_att_2d_masks,
@@ -2670,11 +2973,8 @@ class VLAFlowMatching(nn.Module):
         # Recompute tactile conditions on the FM side for every fresh
         # observation. They are intentionally absent from ``prefix_cache``.
         tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
-        tactile_condition = (
-            self._encode_tactile_adarms(tactile_batch)
-            if tactile_batch is not None and self.tactile_adarms is not None
-            else None
-        )
+        tactile_kv_cache: TactileKVCache = {}
+        tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
         return euler_integrate(
             lambda input_x_t, current_timestep: self.denoise_step(
                 x_t=input_x_t,
@@ -2684,6 +2984,7 @@ class VLAFlowMatching(nn.Module):
                 observation_delay_chunks=observation_delay_chunks,
                 observation_delay_tokens=observation_delay_tokens,
                 tactile_embedding=tactile_embedding,
+                tactile_kv_cache=tactile_kv_cache,
                 tactile_condition=tactile_condition,
                 inference_mode=inference_mode,
                 context_cfg_lambda=context_cfg_lambda,
@@ -2738,11 +3039,8 @@ class VLAFlowMatching(nn.Module):
             and state["action_window"].device == device
         )
         tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
-        tactile_condition = (
-            self._encode_tactile_adarms(tactile_batch)
-            if tactile_batch is not None and self.tactile_adarms is not None
-            else None
-        )
+        tactile_kv_cache: TactileKVCache = {}
+        tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
         if not valid_state:
             if noise is None:
                 noise = self.sample_noise((bsize, horizon, self.config.action_dim), device)
@@ -2757,6 +3055,7 @@ class VLAFlowMatching(nn.Module):
                     observation_delay_chunks=observation_delay_chunks,
                     observation_delay_tokens=observation_delay_tokens,
                     tactile_embedding=tactile_embedding,
+                    tactile_kv_cache=tactile_kv_cache,
                     tactile_condition=tactile_condition,
                     inference_mode="stream",
                 ),
@@ -2788,6 +3087,7 @@ class VLAFlowMatching(nn.Module):
                 observation_delay_chunks=observation_delay_chunks,
                 observation_delay_tokens=observation_delay_tokens,
                 tactile_embedding=tactile_embedding,
+                tactile_kv_cache=tactile_kv_cache,
                 tactile_condition=tactile_condition,
                 inference_mode="stream",
                 apply_head_guidance=False,
@@ -2863,9 +3163,13 @@ class VLAFlowMatching(nn.Module):
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
         )
-        if tactile_mode and not self.config.use_fm_tactile_token:
-            raise ValueError(f"{inference_mode} requires use_fm_tactile_token=True")
-        if tactile_mode and not self._use_tactile_ca0():
+        adarms_ca0 = getattr(self.config, "tactile_adarms_uses_ca0", False)
+        kv_ca0 = getattr(self.config, "fm_tactile_kv_uses_ca0", False)
+        if tactile_mode and not (self.config.use_fm_tactile_token or kv_ca0 or adarms_ca0):
+            raise ValueError(
+                f"{inference_mode} requires use_fm_tactile_token=True, tactile K/V CA0, or tactile AdaLN-Zero CA0"
+            )
+        if tactile_mode and not (self._use_tactile_ca0() or kv_ca0 or adarms_ca0):
             raise ValueError(
                 f"{inference_mode} requires use_tactile_ca0=True; use stream or stream-head without CA0"
             )
@@ -2888,17 +3192,14 @@ class VLAFlowMatching(nn.Module):
             and state["action_window"].shape[:2] == (bsize, horizon)
             and state["action_window"].device == device
         )
+        tactile_kv_cache: TactileKVCache = {}
         if not valid_state:
             if noise is None:
                 noise = self.sample_noise((bsize, horizon, self.config.action_dim), device)
             else:
                 noise = noise.to(device=device, dtype=torch.float32).clone()
             tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
-            tactile_condition = (
-                self._encode_tactile_adarms(tactile_batch)
-                if tactile_batch is not None and self.tactile_adarms is not None
-                else None
-            )
+            tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
             clean_actions = euler_integrate(
                 lambda input_x_t, current_timestep: self.denoise_step(
                     x_t=input_x_t,
@@ -2908,6 +3209,7 @@ class VLAFlowMatching(nn.Module):
                     observation_delay_chunks=observation_delay_chunks,
                     observation_delay_tokens=observation_delay_tokens,
                     tactile_embedding=tactile_embedding,
+                    tactile_kv_cache=tactile_kv_cache,
                     tactile_condition=tactile_condition,
                     inference_mode="stream",
                     context_cfg_lambda=context_cfg_lambda,
@@ -2962,11 +3264,7 @@ class VLAFlowMatching(nn.Module):
 
         if valid_state:
             tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
-            tactile_condition = (
-                self._encode_tactile_adarms(tactile_batch)
-                if tactile_batch is not None and self.tactile_adarms is not None
-                else None
-            )
+            tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
         denoise_result = self.denoise_step(
             prefix_pad_masks=prefix_pad_masks,
             past_key_values=prefix_cache["past_key_values"],
@@ -2975,6 +3273,7 @@ class VLAFlowMatching(nn.Module):
             observation_delay_chunks=observation_delay_chunks,
             observation_delay_tokens=observation_delay_tokens,
             tactile_embedding=tactile_embedding,
+            tactile_kv_cache=tactile_kv_cache,
             tactile_condition=tactile_condition,
             inference_mode="stream",
             context_cfg_lambda=context_cfg_lambda,
@@ -3152,18 +3451,28 @@ class VLAFlowMatching(nn.Module):
         apply_head_guidance=True,
         return_tactile_copy: bool = False,
         return_tactile_lambda: bool = False,
+        tactile_kv_cache: TactileKVCache | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         if tactile_embedding is None and tactile_batch is not None:
             tactile_embedding = self._encode_tactile(tactile_batch)
-        if tactile_condition is None and tactile_batch is not None and self.tactile_adarms is not None:
-            tactile_condition = self._encode_tactile_adarms(tactile_batch)
+        if tactile_condition is None and (tactile_batch is not None or tactile_embedding is not None):
+            tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
+        suffix_tactile = self._fm_tactile_suffix_embedding(tactile_embedding)
+        tactile_count = self._tactile_token_count(suffix_tactile)
+        has_ca0 = self._has_tactile_ca0(tactile_count, tactile_condition)
+        if return_tactile_copy and not has_ca0:
+            raise ValueError(
+                "return_tactile_copy requires use_tactile_ca0=True with FM tactile tokens "
+                "or tactile_adarms_target='ca0' with a tactile observation, or FM tactile K/V CA0"
+            )
         suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
             x_t,
             timestep,
             observation_delay_chunks=observation_delay_chunks,
             observation_delay_tokens=observation_delay_tokens,
-            tactile_embedding=tactile_embedding,
+            tactile_embedding=suffix_tactile,
+            has_ca0=has_ca0,
         )
 
         suffix_len = suffix_pad_masks.shape[1]
@@ -3175,7 +3484,6 @@ class VLAFlowMatching(nn.Module):
 
         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
         delay_token_count = self._delay_token_count(x_t.shape[1])
-        tactile_count = self._tactile_token_count(tactile_embedding)
         has_summary = bool(tactile_count and self._use_tactile_summary())
         tactile_block_count = tactile_count + int(has_summary)
         if self.observation_delay_token_embedding is not None:
@@ -3183,12 +3491,11 @@ class VLAFlowMatching(nn.Module):
                 full_att_2d_masks,
                 prefix_len=prefix_len,
                 action_count=x_t.shape[1],
-                action_start_offset=delay_token_count
-                + (tactile_block_count + int(self._use_tactile_ca0()) if tactile_count else 0),
+                action_start_offset=delay_token_count + tactile_block_count + int(has_ca0),
                 query_offset=prefix_len,
                 delay_token_count=delay_token_count,
             )
-        if tactile_embedding is not None and self.config.use_fm_tactile_token:
+        if tactile_count:
             full_att_2d_masks = self._apply_tactile_token_mask(
                 full_att_2d_masks,
                 prefix_len=prefix_len,
@@ -3196,28 +3503,42 @@ class VLAFlowMatching(nn.Module):
                 query_offset=prefix_len,
                 delay_token=delay_token_count,
                 tactile_token_count=tactile_count,
-                tactile_frame_size=2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1,
+                tactile_frame_size=self._fm_tactile_suffix_frame_size(),
                 causal=getattr(self.config, "use_tactile_causal_attention", False),
                 read_prefix=not getattr(self.config, "tactile_no_vlm_attention", False),
                 read_vlm_tactile=getattr(self.config, "fm_tactile_reads_vlm_tactile", True),
-                use_ca0=self._use_tactile_ca0(),
+                use_ca0=has_ca0,
+                ca0_reads_tactile=self._use_tactile_ca0(),
                 tactile_action_count=getattr(self.config, "streaming_chunk_size", self.config.chunk_size),
                 prefix_tactile_mask=self._prefix_tactile_keys(prefix_pad_masks),
                 has_summary=has_summary,
                 summary_only=getattr(self.config, "fm_tactile_summary_only", True),
-                all_actions=getattr(self.config, "fm_tactile_all_actions", False),
+                all_actions=self._fm_tactile_suffix_all_actions(),
+            )
+        elif has_ca0:
+            self._isolate_ca0(
+                full_att_2d_masks, prefix_len + suffix_pad_masks.shape[1] - x_t.shape[1], prefix_len
             )
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         prefix_tactile_count = self._prefix_tactile_keys(prefix_pad_masks).sum(-1, keepdim=True)
-        fingers = 2 if getattr(self.config, "use_tactile_finger_tokens", False) else 1
         stride = 5 if getattr(self.config, "use_tactile_tcn", False) else 1
-        prefix_offsets = prefix_offsets + prefix_tactile_count // fingers * stride - prefix_tactile_count
+        prefix_frame_size = self._tactile_tokens_per_frame(vlm=True)
+        prefix_offsets = (
+            prefix_offsets + prefix_tactile_count // prefix_frame_size * stride - prefix_tactile_count
+        )
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
         position_tactile_mask = torch.zeros_like(suffix_pad_masks)
         if tactile_count:
             position_tactile_mask[:, delay_token_count : delay_token_count + tactile_count] = True
         position_ids = self._fm_tactile_position_ids(
-            position_ids, position_tactile_mask, delay_token_count, tactile_count
+            position_ids, position_tactile_mask, delay_token_count, tactile_count, has_ca0
+        )
+        tactile_kv_cache, tactile_kv_receivers = self._prepare_tactile_kv(
+            tactile_embedding,
+            position_ids,
+            x_t.shape[1],
+            tactile_kv_cache,
+            suffix_tactile_count=tactile_count,
         )
 
         outputs_embeds, _ = self.vlm_with_expert.forward(
@@ -3228,12 +3549,18 @@ class VLAFlowMatching(nn.Module):
             auxiliary_token_count=delay_token_count + tactile_block_count,
             tactile_token_index=delay_token_count if tactile_count else None,
             tactile_token_count=tactile_block_count,
-            tactile_condition=tactile_condition,
+            tactile_kv_cache=tactile_kv_cache,
+            tactile_kv_receivers=tactile_kv_receivers,
+            tactile_condition=self._tactile_adarms_condition(tactile_condition, suffix_len, x_t.shape[1]),
+            tactile_modulation_mask=self._tactile_adarms_mask(
+                tactile_condition, suffix_pad_masks, x_t.shape[1]
+            ),
             use_cache=self.config.use_cache,
             noise_condition=self._noise_condition(
                 timestep,
                 x_t.shape[1],
                 tactile_token=tactile_block_count,
+                has_ca0=has_ca0,
             ),
             delay_modulation_mask=self._observation_delay_modulation_mask(
                 batch_size, x_t.device, observation_delay_chunks, observation_delay_tokens
@@ -3245,6 +3572,7 @@ class VLAFlowMatching(nn.Module):
                 observation_delay_tokens,
                 action_count=x_t.shape[1],
                 tactile_token=tactile_block_count,
+                has_ca0=has_ca0,
             ),
         )
         if past_key_values is not None:
@@ -3261,10 +3589,6 @@ class VLAFlowMatching(nn.Module):
         )
         tactile_copy_out = None
         if return_tactile_copy:
-            if not self._use_tactile_ca0():
-                raise ValueError("return_tactile_copy requires use_tactile_ca0=True")
-            if tactile_embedding is None or not self.config.use_fm_tactile_token:
-                raise ValueError("return_tactile_copy requires use_fm_tactile_token=True and tactile input")
             tactile_copy_out = suffix_out[:, -(x_t.shape[1] + 1)]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)

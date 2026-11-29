@@ -1,0 +1,16 @@
+schema_version: 1
+extends: base.yaml
+
+exp_name: "20261126_003"
+scripts: "FM tactile adaln: all_actions"
+
+policy:
+  streaming: true
+  streaming_attention_mode: bidirectional
+  n_obs_steps: 21
+  observation_delay_max_tokens: 20
+  use_observation_delay_adaln_zero: true
+  use_tactile: true
+  use_tactile_delta: true
+  use_tactile_adarms: true
+  tactile_adarms_target: all_actions

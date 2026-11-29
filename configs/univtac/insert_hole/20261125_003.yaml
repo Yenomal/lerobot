@@ -2,7 +2,7 @@ schema_version: 1
 extends: base.yaml
 
 exp_name: "20261125_003"
-scripts: "FM tactile token: implicitly tactile time"
+scripts: "FM tactile token: baseline first_chunk"
 
 policy:
   streaming: true
@@ -14,4 +14,3 @@ policy:
   use_fm_tactile_token: true
   use_tactile_delta: true
   fm_tactile_token_history_length: 1
-  fm_tactile_stop_gradient_to_vlm: true

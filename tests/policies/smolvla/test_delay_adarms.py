@@ -76,6 +76,7 @@ def make_model(monkeypatch):
         modality_count_bias=False,
         expert_width_multiplier=1.0,
         self_attn_every_n_layers=2,
+        **policy_options,
     ):
         return VLAFlowMatching(
             SmolVLAConfig(
@@ -92,7 +93,7 @@ def make_model(monkeypatch):
                 use_observation_delay_sincos=sincos,
                 use_observation_delay_embedding=embedding,
                 use_observation_delay_token=delay_token,
-                use_tactile=tactile or tactile_adarms,
+                use_tactile=tactile or tactile_adarms or policy_options.get("use_fm_tactile_kv_cache", False),
                 use_tactile_adarms=tactile_adarms,
                 use_fm_tactile_token=tactile,
                 use_tactile_ca0=True,
@@ -106,6 +107,7 @@ def make_model(monkeypatch):
                 num_vlm_layers=2,
                 num_expert_layers=2,
                 self_attn_every_n_layers=self_attn_every_n_layers,
+                **policy_options,
             )
         )
 

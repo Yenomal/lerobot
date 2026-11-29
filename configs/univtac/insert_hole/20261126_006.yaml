@@ -1,0 +1,18 @@
+schema_version: 1
+extends: base.yaml
+
+exp_name: "20261126_006"
+scripts: "FM tactile cross attention: first_chunk"
+
+policy:
+  streaming: true
+  streaming_attention_mode: bidirectional
+  n_obs_steps: 21
+  observation_delay_max_tokens: 20
+  use_observation_delay_adaln_zero: true
+  use_tactile: true
+  use_tactile_delta: false
+  use_tactile_current_only: true
+  use_fm_tactile_kv_cache: true
+  fm_tactile_kv_scope: first_chunk
+  fm_tactile_token_history_length: 1

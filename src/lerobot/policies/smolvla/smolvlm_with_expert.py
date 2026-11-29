@@ -39,6 +39,18 @@ else:
     SmolVLMForConditionalGeneration = None
 
 
+TactileKVCache = dict[int, tuple[torch.Tensor, torch.Tensor]]
+
+
+def cross_attention_position_ids(
+    positions: torch.Tensor, *, cls_start: int = 0, cls_count: int = 0
+) -> torch.Tensor:
+    origin_positions = positions
+    if cls_count:
+        origin_positions = torch.cat((positions[:, :cls_start], positions[:, cls_start + cls_count :]), dim=1)
+    return positions - origin_positions.amin(dim=1, keepdim=True)
+
+
 def apply_rope(x, positions, max_wavelength=10_000):
     """
     Applies RoPE positions [B, L] to x [B, L, H, D].
@@ -165,9 +177,15 @@ class SmolVLMWithExpertModel(nn.Module):
         use_tactile_adarms: bool = False,
         tactile_residual_delta: bool = False,
         use_tactile_cross_attention: bool = False,
+        use_fm_tactile_kv_cache: bool = False,
+        use_fm_tactile_kv_self_attention: bool = False,
+        use_fm_tactile_serial_attention: bool = False,
         use_tactile_self_attention: bool = True,
         use_modality_count_bias: bool = False,
         fm_tactile_stop_gradient_to_vlm: bool = False,
+        tactile_transformer_num_layers: int = 0,
+        tactile_cls_reads_patches: bool = False,
+        tactile_cls_in_suffix: bool = False,
     ):
         super().__init__()
         require_package("transformers", extra="smolvla")
@@ -200,6 +218,12 @@ class SmolVLMWithExpertModel(nn.Module):
             )
             lm_expert_config.num_hidden_layers = num_expert_layers
         self.lm_expert = AutoModel.from_config(lm_expert_config)
+        decoder_layer = type(self.lm_expert.layers[0])
+        self.tactile_transformer_layers = nn.ModuleList(
+            decoder_layer(lm_expert_config, layer_idx) for layer_idx in range(tactile_transformer_num_layers)
+        )
+        self.tactile_cls_reads_patches = tactile_cls_reads_patches
+        self.tactile_cls_in_suffix = tactile_cls_in_suffix
 
         if use_noise_adarms:
             for layer in self.lm_expert.layers:
@@ -243,30 +267,64 @@ class SmolVLMWithExpertModel(nn.Module):
         self.num_expert_layers = len(self.lm_expert.layers)
         self.self_attn_every_n_layers = self_attn_every_n_layers
         if "cross" in attention_mode:
-            # Reshape qkv projections to have the same input dimension as the vlm
-            for layer_idx in range(len(self.lm_expert.layers)):
-                if self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0:
+            kv_width = lm_expert_config.num_key_value_heads * lm_expert_config.head_dim
+            # Preserve saved projection shapes for legacy policies with fewer expert layers.
+            expert_layers = self.lm_expert.layers
+            if use_fm_tactile_kv_cache:
+                _, expert_layers = self.get_model_layers([self.get_vlm_model().text_model, self.lm_expert])
+            for layer_idx, expert_layer in enumerate(expert_layers):
+                if expert_layer is None:
                     continue
-                self.lm_expert.layers[layer_idx].self_attn.k_proj = nn.Linear(
+                use_self_attention = self._uses_self_attention(layer_idx)
+                if use_fm_tactile_kv_cache and (
+                    use_fm_tactile_serial_attention
+                    or use_fm_tactile_kv_self_attention
+                    or not use_self_attention
+                ):
+                    expert_layer.tactile_kv_k = nn.Linear(
+                        lm_expert_config.hidden_size, kv_width, bias=lm_expert_config.attention_bias
+                    )
+                    expert_layer.tactile_kv_v = nn.Linear(
+                        lm_expert_config.hidden_size, kv_width, bias=lm_expert_config.attention_bias
+                    )
+                if use_fm_tactile_serial_attention:
+                    hidden_size = lm_expert_config.hidden_size
+                    query_width = lm_expert_config.num_attention_heads * lm_expert_config.head_dim
+                    expert_layer.tactile_serial_norm = nn.RMSNorm(
+                        hidden_size, eps=lm_expert_config.rms_norm_eps
+                    )
+                    expert_layer.tactile_serial_q = nn.Linear(
+                        hidden_size, query_width, bias=lm_expert_config.attention_bias
+                    )
+                    expert_layer.tactile_serial_o = nn.Linear(
+                        query_width, hidden_size, bias=lm_expert_config.attention_bias
+                    )
+                    nn.init.zeros_(expert_layer.tactile_serial_o.weight)
+                    if expert_layer.tactile_serial_o.bias is not None:
+                        nn.init.zeros_(expert_layer.tactile_serial_o.bias)
+                if use_self_attention:
+                    continue
+                expert_layer.self_attn.k_proj = nn.Linear(
                     config.text_config.num_key_value_heads * config.text_config.head_dim,
-                    lm_expert_config.num_key_value_heads * lm_expert_config.head_dim,
+                    kv_width,
                     bias=lm_expert_config.attention_bias,
                 )
-                self.lm_expert.layers[layer_idx].self_attn.v_proj = nn.Linear(
+                expert_layer.self_attn.v_proj = nn.Linear(
                     config.text_config.num_key_value_heads * config.text_config.head_dim,
-                    lm_expert_config.num_key_value_heads * lm_expert_config.head_dim,
+                    kv_width,
                     bias=lm_expert_config.attention_bias,
                 )
                 if use_tactile_cross_attention:
-                    # Live tactile K/V come from the expert stream, whose width
-                    # differs from both VLM hidden states and cached VLM K/V.
-                    kv_width = lm_expert_config.num_key_value_heads * lm_expert_config.head_dim
-                    self.lm_expert.layers[layer_idx].tactile_cross_k = nn.Linear(
+                    expert_layer.tactile_cross_k = nn.Linear(
                         lm_expert_config.hidden_size, kv_width, bias=lm_expert_config.attention_bias
                     )
-                    self.lm_expert.layers[layer_idx].tactile_cross_v = nn.Linear(
+                    expert_layer.tactile_cross_v = nn.Linear(
                         lm_expert_config.hidden_size, kv_width, bias=lm_expert_config.attention_bias
                     )
+        if use_fm_tactile_kv_cache and not any(
+            hasattr(layer, "tactile_kv_k") for layer in self.lm_expert.layers
+        ):
+            raise ValueError("use_fm_tactile_kv_cache requires at least one FM layer configured to read it")
         # Remove unused embed_tokens
         self.lm_expert.embed_tokens = None
 
@@ -278,6 +336,7 @@ class SmolVLMWithExpertModel(nn.Module):
         self.attention_mode = attention_mode
         self.use_modality_count_bias = use_modality_count_bias
         self.use_tactile_self_attention = use_tactile_self_attention
+        self.use_fm_tactile_serial_attention = use_fm_tactile_serial_attention
         self.fm_tactile_stop_gradient_to_vlm = fm_tactile_stop_gradient_to_vlm
         self.expert_hidden_size = lm_expert_config.hidden_size
         self.set_requires_grad()
@@ -372,6 +431,7 @@ class SmolVLMWithExpertModel(nn.Module):
         noise_condition: torch.Tensor | None = None,
         delay_modulation_mask: torch.Tensor | None = None,
         tactile_condition: torch.Tensor | None = None,
+        tactile_modulation_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         norm = layer.input_layernorm if branch == "attention" else layer.post_attention_layernorm
         if noise_condition is not None:
@@ -392,7 +452,12 @@ class SmolVLMWithExpertModel(nn.Module):
                 else modulated
             )
         if tactile_condition is not None:
-            normalized = layer.tactile_adaln_zero[branch](normalized, tactile_condition)
+            modulated = layer.tactile_adaln_zero[branch](normalized, tactile_condition)
+            normalized = (
+                torch.where(tactile_modulation_mask, modulated, normalized)
+                if tactile_modulation_mask is not None
+                else modulated
+            )
         return normalized
 
     @staticmethod
@@ -404,6 +469,7 @@ class SmolVLMWithExpertModel(nn.Module):
         noise_condition: torch.Tensor | None = None,
         delay_modulation_mask: torch.Tensor | None = None,
         tactile_condition: torch.Tensor | None = None,
+        tactile_modulation_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         gated = None
         if noise_condition is not None:
@@ -413,16 +479,19 @@ class SmolVLMWithExpertModel(nn.Module):
             gated = layer.observation_delay_adaln_zero[branch].gate(residual, condition)
             if delay_modulation_mask is not None:
                 gated = torch.where(delay_modulation_mask[:, None, None], gated, residual)
-        if tactile_condition is not None:
-            tactile_gated = layer.tactile_adaln_zero[branch].gate(residual, tactile_condition)
-            # Sum learned gates: multiplying zero-initialized gates would block
-            # gradients to both branches. Without another gate, tactile owns it.
-            if gated is not None:
-                return gated + tactile_gated
-            if layer.tactile_residual_delta:
-                return residual + tactile_gated
-            return tactile_gated
-        return residual if gated is None else gated
+        base = residual if gated is None else gated
+        if tactile_condition is None:
+            return base
+
+        tactile_gated = layer.tactile_adaln_zero[branch].gate(residual, tactile_condition)
+        # Sum independent residual gates to preserve gradients to each gate.
+        if gated is not None or layer.tactile_residual_delta:
+            tactile_gated = base + tactile_gated
+        return (
+            torch.where(tactile_modulation_mask, tactile_gated, base)
+            if tactile_modulation_mask is not None
+            else tactile_gated
+        )
 
     @staticmethod
     def _modality_count_bias(
@@ -488,6 +557,34 @@ class SmolVLMWithExpertModel(nn.Module):
         ]
         return torch.cat(outputs, dim=1)
 
+    @staticmethod
+    def _insert_tactile_kv(
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        attention_mask: torch.Tensor,
+        attention_bias: torch.Tensor | None,
+        tactile_kv: tuple[torch.Tensor, torch.Tensor],
+        receivers: torch.Tensor,
+        key_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        tactile_keys, tactile_values = tactile_kv
+        num_tactile_keys = tactile_keys.shape[1]
+        prefix_query_count = attention_mask.shape[1] - receivers.shape[0]
+        visible = F.pad(receivers, (prefix_query_count, 0))[None, :, None].expand(
+            attention_mask.shape[0], -1, num_tactile_keys
+        )
+        keys = torch.cat([keys[:, :key_index], tactile_keys, keys[:, key_index:]], dim=1)
+        values = torch.cat([values[:, :key_index], tactile_values, values[:, key_index:]], dim=1)
+        attention_mask = torch.cat(
+            [attention_mask[..., :key_index], visible, attention_mask[..., key_index:]], dim=-1
+        )
+        if attention_bias is not None:
+            zeros = attention_bias.new_zeros((*attention_bias.shape[:-1], num_tactile_keys))
+            attention_bias = torch.cat(
+                [attention_bias[..., :key_index], zeros, attention_bias[..., key_index:]], dim=-1
+            )
+        return keys, values, attention_mask, attention_bias
+
     def forward_attn_layer(
         self,
         model_layers,
@@ -504,9 +601,12 @@ class SmolVLMWithExpertModel(nn.Module):
         noise_condition: torch.Tensor | None = None,
         delay_modulation_mask: torch.Tensor | None = None,
         tactile_condition: torch.Tensor | None = None,
+        tactile_modulation_mask: torch.Tensor | None = None,
         auxiliary_token_count: int = 0,
         tactile_token_index: int | None = None,
         tactile_token_count: int = 1,
+        tactile_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        tactile_kv_receivers: torch.Tensor | None = None,
     ) -> "tuple[list[torch.Tensor], DynamicCache | None]":
         query_states = []
         key_states = []
@@ -523,6 +623,7 @@ class SmolVLMWithExpertModel(nn.Module):
                 noise_condition if i == 1 else None,
                 delay_modulation_mask if i == 1 else None,
                 tactile_condition if i == 1 else None,
+                tactile_modulation_mask if i == 1 else None,
             )
 
             input_shape = hidden_states.shape[:-1]
@@ -573,15 +674,14 @@ class SmolVLMWithExpertModel(nn.Module):
             key_states = key_states.transpose(1, 2)
             value_states = value_states.transpose(1, 2)
 
-        if (
-            not self.use_tactile_self_attention
-            and tactile_token_index is not None
-            and inputs_embeds[1] is not None
-            and model_layers[1][layer_idx] is not None
-        ):
-            suffix_length = inputs_embeds[1].shape[1]
+        suffix_length = (
+            inputs_embeds[1].shape[1]
+            if inputs_embeds[1] is not None and model_layers[1][layer_idx] is not None
+            else 0
+        )
+        prefix_length = key_states.shape[1] - suffix_length
+        if not self.use_tactile_self_attention and tactile_token_index is not None and suffix_length:
             query_start = query_states.shape[1] - suffix_length
-            key_start = key_states.shape[1] - suffix_length
             tactile_end = tactile_token_index + tactile_token_count
             # Keep tactile's own time mask and prefix reads. Only action/CA0
             # reads of live tactile are disabled, on this layer's private mask.
@@ -589,18 +689,27 @@ class SmolVLMWithExpertModel(nn.Module):
             attention_mask_[
                 :,
                 query_start + tactile_end :,
-                key_start + tactile_token_index : key_start + tactile_end,
+                prefix_length + tactile_token_index : prefix_length + tactile_end,
             ] = False
 
-        if (
-            self.use_modality_count_bias
-            and inputs_embeds[1] is not None
-            and model_layers[1][layer_idx] is not None
-        ):
-            suffix_length = inputs_embeds[1].shape[1]
+        if tactile_kv is not None and suffix_length:
+            assert tactile_kv_receivers is not None
+            # Keep the extra keys with the auxiliary group and outside the reusable VLM cache.
+            key_states, value_states, attention_mask_, _attention_bias = self._insert_tactile_kv(
+                key_states,
+                value_states,
+                attention_mask_,
+                _attention_bias,
+                tactile_kv,
+                tactile_kv_receivers,
+                prefix_length + auxiliary_token_count,
+            )
+            auxiliary_token_count += tactile_kv[0].shape[1]
+
+        if self.use_modality_count_bias and suffix_length:
             count_bias = self._modality_count_bias(
                 attention_mask_,
-                prefix_key_count=key_states.shape[1] - suffix_length,
+                prefix_key_count=prefix_length,
                 auxiliary_key_count=auxiliary_token_count,
                 fm_query_start=query_states.shape[1] - suffix_length,
             )
@@ -609,11 +718,8 @@ class SmolVLMWithExpertModel(nn.Module):
             self.fm_tactile_stop_gradient_to_vlm
             and torch.is_grad_enabled()
             and tactile_token_index is not None
-            and inputs_embeds[1] is not None
-            and model_layers[1][layer_idx] is not None
+            and suffix_length
         ):
-            suffix_length = inputs_embeds[1].shape[1]
-            prefix_length = key_states.shape[1] - suffix_length
             att_output = self._attend_with_detached_tactile_prefix(
                 attention_mask_,
                 batch_size,
@@ -649,8 +755,11 @@ class SmolVLMWithExpertModel(nn.Module):
         noise_condition: torch.Tensor | None = None,
         delay_modulation_mask: torch.Tensor | None = None,
         tactile_condition: torch.Tensor | None = None,
+        tactile_modulation_mask: torch.Tensor | None = None,
         tactile_token_index: int | None = None,
         tactile_token_count: int = 1,
+        tactile_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        tactile_kv_receivers: torch.Tensor | None = None,
     ) -> "tuple[list[torch.Tensor], DynamicCache | None]":
         attention_interface = self.get_attention_interface()
 
@@ -716,6 +825,7 @@ class SmolVLMWithExpertModel(nn.Module):
                 noise_condition,
                 delay_modulation_mask,
                 tactile_condition,
+                tactile_modulation_mask,
             )
 
             expert_input_shape = expert_hidden_states.shape[:-1]
@@ -739,9 +849,13 @@ class SmolVLMWithExpertModel(nn.Module):
                 *_value_states.shape[:-1], -1, expert_layer.self_attn.head_dim
             )
 
-            expert_position_id = (
-                expert_position_id - torch.min(expert_position_id, dim=1, keepdim=True).values
-            )  # start from 0
+            expert_position_id = cross_attention_position_ids(
+                expert_position_id,
+                cls_start=tactile_token_index or 0,
+                cls_count=tactile_token_count
+                if self.tactile_cls_in_suffix and tactile_token_index is not None
+                else 0,
+            )
             expert_attention_mask = attention_mask[
                 :, -inputs_embeds[1].shape[1] :, : expert_key_states.shape[1] :
             ]  # take into account kv
@@ -779,6 +893,20 @@ class SmolVLMWithExpertModel(nn.Module):
                 if expert_attention_bias is not None:
                     expert_attention_bias = F.pad(expert_attention_bias, (0, tactile_token_count))
                 # These K/V are transient: never append them to the VLM cache.
+
+            if tactile_kv is not None:
+                assert tactile_kv_receivers is not None
+                expert_key_states, expert_value_states, expert_attention_mask, expert_attention_bias = (
+                    self._insert_tactile_kv(
+                        expert_key_states,
+                        expert_value_states,
+                        expert_attention_mask,
+                        expert_attention_bias,
+                        tactile_kv,
+                        tactile_kv_receivers,
+                        expert_key_states.shape[1],
+                    )
+                )
 
             if self.use_modality_count_bias:
                 count_bias = self._modality_count_bias(
@@ -848,6 +976,74 @@ class SmolVLMWithExpertModel(nn.Module):
             expert_layers.append(expert_layer)
         return [vlm_layers, expert_layers]
 
+    def _uses_self_attention(self, layer_idx: int) -> bool:
+        return self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0
+
+    def fuse_tactile_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Run FM-style decoder blocks over each frame's tactile tokens."""
+        # Learned patch embeddings supply spatial position. FM applies temporal RoPE after K/V projection.
+        shape = (1, tokens.shape[1], self.config.text_config.head_dim)
+        position_embeddings = (tokens.new_ones(shape), tokens.new_zeros(shape))
+        attention_mask = None
+        if self.tactile_cls_reads_patches:
+            token_count = tokens.shape[1]
+            attention_mask = tokens.new_zeros((1, 1, token_count, token_count))
+            attention_mask[..., 1:, 0] = -torch.inf
+        for layer in self.tactile_transformer_layers:
+            tokens = layer(
+                tokens,
+                attention_mask=attention_mask,
+                position_embeddings=position_embeddings,
+                is_causal=False,
+            )
+        return tokens
+
+    def project_tactile_kv(
+        self,
+        tokens: torch.Tensor,
+        *,
+        cross_position_ids: torch.Tensor,
+        self_position_ids: torch.Tensor,
+        cross_only_token_count: int = 0,
+    ) -> TactileKVCache:
+        """Build per-layer FM K/V from encoder tokens and rotate K once."""
+        _, expert_layers = self.get_model_layers([self.get_vlm_model().text_model, self.lm_expert])
+        cache: TactileKVCache = {}
+        for layer_idx, layer in enumerate(expert_layers):
+            if layer is None or not hasattr(layer, "tactile_kv_k"):
+                continue
+            layer_tokens = tokens
+            position_ids = cross_position_ids
+            if not self.use_fm_tactile_serial_attention and self._uses_self_attention(layer_idx):
+                position_ids = self_position_ids
+                if cross_only_token_count:
+                    layer_tokens = tokens[:, :-cross_only_token_count]
+                    position_ids = position_ids[:, :-cross_only_token_count]
+            head_shape = (*layer_tokens.shape[:2], -1, layer.self_attn.head_dim)
+            keys = layer.tactile_kv_k(layer_tokens.to(layer.tactile_kv_k.weight.dtype)).view(head_shape)
+            values = layer.tactile_kv_v(layer_tokens.to(layer.tactile_kv_v.weight.dtype)).view(head_shape)
+            cache[layer_idx] = (apply_rope(keys, position_ids), values)
+        return cache
+
+    def _serial_tactile_attention(
+        self,
+        layer: nn.Module,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        tactile_kv: tuple[torch.Tensor, torch.Tensor],
+        receivers: torch.Tensor,
+    ) -> torch.Tensor:
+        keys, values = tactile_kv
+        batch_size, query_count, _ = hidden_states.shape
+        head_dim = keys.shape[-1]
+        normalized = layer.tactile_serial_norm(hidden_states)
+        queries = layer.tactile_serial_q(normalized.to(layer.tactile_serial_q.weight.dtype))
+        queries = apply_rope(queries.reshape(batch_size, query_count, -1, head_dim), positions)
+        mask = receivers[None, :, None].expand(batch_size, query_count, keys.shape[1])
+        attended = self.get_attention_interface()(mask, batch_size, head_dim, queries, keys, values, None)
+        residual = layer.tactile_serial_o(attended.to(layer.tactile_serial_o.weight.dtype))
+        return residual.masked_fill(~receivers[None, :, None], 0).to(hidden_states.dtype)
+
     def forward(
         self,
         attention_mask: torch.Tensor | None = None,
@@ -863,6 +1059,9 @@ class SmolVLMWithExpertModel(nn.Module):
         tactile_token_index: int | None = None,
         tactile_token_count: int = 1,
         auxiliary_token_count: int = 0,
+        tactile_modulation_mask: torch.Tensor | None = None,
+        tactile_kv_cache: TactileKVCache | None = None,
+        tactile_kv_receivers: torch.Tensor | None = None,
     ):
         if inputs_embeds is None:
             raise ValueError(
@@ -887,15 +1086,24 @@ class SmolVLMWithExpertModel(nn.Module):
         if fill_kv_cache:
             past_key_values = DynamicCache()
 
+        serial_positions = None
+        if self.use_fm_tactile_serial_attention and tactile_kv_cache:
+            assert tactile_kv_receivers is not None and position_ids is not None
+            serial_positions = cross_attention_position_ids(
+                position_ids[:, -tactile_kv_receivers.numel() :],
+                cls_start=tactile_token_index or 0,
+                cls_count=tactile_token_count
+                if self.tactile_cls_in_suffix and tactile_token_index is not None
+                else 0,
+            )
+
         # RMSNorm
         num_layers = self.num_vlm_layers
         head_dim = self.vlm.config.text_config.head_dim
         for layer_idx in range(num_layers):
-            if (
-                fill_kv_cache
-                or "cross" not in self.attention_mode
-                or (self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0)
-            ):
+            tactile_kv = tactile_kv_cache.get(layer_idx) if tactile_kv_cache is not None else None
+            main_tactile_kv = None if self.use_fm_tactile_serial_attention else tactile_kv
+            if fill_kv_cache or "cross" not in self.attention_mode or self._uses_self_attention(layer_idx):
                 att_outputs, past_key_values = self.forward_attn_layer(
                     model_layers,
                     inputs_embeds,
@@ -911,9 +1119,12 @@ class SmolVLMWithExpertModel(nn.Module):
                     noise_condition=noise_condition,
                     delay_modulation_mask=delay_modulation_mask,
                     tactile_condition=tactile_condition,
+                    tactile_modulation_mask=tactile_modulation_mask,
                     auxiliary_token_count=auxiliary_token_count,
                     tactile_token_index=tactile_token_index,
                     tactile_token_count=tactile_token_count,
+                    tactile_kv=main_tactile_kv,
+                    tactile_kv_receivers=tactile_kv_receivers,
                 )
             else:
                 att_outputs, past_key_values = self.forward_cross_attn_layer(
@@ -931,8 +1142,11 @@ class SmolVLMWithExpertModel(nn.Module):
                     noise_condition=noise_condition,
                     delay_modulation_mask=delay_modulation_mask,
                     tactile_condition=tactile_condition,
+                    tactile_modulation_mask=tactile_modulation_mask,
                     tactile_token_index=tactile_token_index,
                     tactile_token_count=tactile_token_count,
+                    tactile_kv=main_tactile_kv,
+                    tactile_kv_receivers=tactile_kv_receivers,
                 )
             outputs_embeds = []
             start = 0
@@ -961,9 +1175,15 @@ class SmolVLMWithExpertModel(nn.Module):
                         time_condition,
                         delay_modulation_mask if i == 1 else None,
                         tactile_condition if i == 1 else None,
+                        tactile_modulation_mask if i == 1 else None,
                     )
 
                     out_emb += hidden_states
+                    if i == 1 and serial_positions is not None and tactile_kv is not None:
+                        assert tactile_kv_receivers is not None
+                        out_emb = out_emb + self._serial_tactile_attention(
+                            layer, out_emb, serial_positions, tactile_kv, tactile_kv_receivers
+                        )
                     after_first_residual = out_emb.clone()
 
                     out_emb = self._conditioned_norm(
@@ -974,6 +1194,7 @@ class SmolVLMWithExpertModel(nn.Module):
                         time_condition,
                         delay_modulation_mask if i == 1 else None,
                         tactile_condition if i == 1 else None,
+                        tactile_modulation_mask if i == 1 else None,
                     )
                     out_emb = layer.mlp(out_emb)
                     out_emb = self._conditioned_residual(
@@ -984,6 +1205,7 @@ class SmolVLMWithExpertModel(nn.Module):
                         time_condition,
                         delay_modulation_mask if i == 1 else None,
                         tactile_condition if i == 1 else None,
+                        tactile_modulation_mask if i == 1 else None,
                     )
 
                     out_emb += after_first_residual

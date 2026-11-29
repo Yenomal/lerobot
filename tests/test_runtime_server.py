@@ -233,6 +233,23 @@ def test_runtime_rejects_invalid_tactile_strength(strength):
         RuntimeSession(runner_for(ConformingPolicy(tiny_config())), queue_size=8, tactile_cfg_lambda=strength)
 
 
+@pytest.mark.parametrize("fm_stride", [1, 5])
+def test_runtime_collects_history_for_independent_fm_tactile_kv(fm_stride):
+    config = tiny_config()
+    config.use_fm_tactile_kv_cache = True
+    config.fm_tactile_token_history_length = 3
+    config.fm_tactile_token_history_stride = fm_stride
+    runtime = RuntimeSession(runner_for(ConformingPolicy(config)), queue_size=8)
+    key = "observation.tactile.left_marker"
+    try:
+        span = 1 + 2 * fm_stride
+        for index in range(span + 1):
+            snapshot = runtime._observation({key: np.array([index], dtype=np.float32)}, "move", index)
+        assert snapshot.tactile_history[key][:, 0].tolist() == list(range(1, span + 1))
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("unit", ["tokens", "chunks"])
 def test_stream_head_passes_current_prefix_age_to_policy_batch(unit):
     policy = ConformingPolicy(tiny_config())

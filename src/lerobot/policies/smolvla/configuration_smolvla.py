@@ -79,10 +79,27 @@ class SmolVLAConfig(PreTrainedConfig):
     tactile_normalization: Literal["legacy", "image_size"] = "legacy"
     # Subtract the preprocessed baseline from the preprocessed current coordinates.
     use_tactile_delta: bool = False
+    # Feed only the preprocessed current coordinates to the tactile encoder.
+    use_tactile_current_only: bool = False
+    # Horizontally reflect the right UniVTAC marker grid into the left finger's axes.
+    use_tactile_mirror: bool = False
     # One token per finger, with shared per-branch encoder and learned finger IDs.
     use_tactile_finger_tokens: bool = False
+    # Six joint left/right marker patches per FM tactile frame.
+    use_fm_tactile_patch_tokens: bool = False
+    # Prepend an independently encoded full-grid token to each frame's patch tokens.
+    use_fm_tactile_global_token: bool = False
+    # Fuse each frame's patches and a learned CLS with a tactile self-attention encoder.
+    use_fm_tactile_transformer: bool = False
+    fm_tactile_transformer_num_layers: int = 1
+    fm_tactile_cls_injection: Literal["joint_kv", "token", "cross_attention", "adaln"] = "joint_kv"
+    fm_tactile_cls_attention: Literal["bidirectional", "cls_reads_patches"] = "bidirectional"
+    # Include cached CLS alongside patch K/V in the FM self-attention layers.
+    use_fm_tactile_cls_kv_self_attention: bool = False
     # Legacy option name: per-layer RMSNorm scale/shift and zero residual gates.
     use_tactile_adarms: bool = False
+    tactile_adarms_target: Literal["all_tokens", "ca0", "first_chunk", "all_actions"] = "all_tokens"
+    tactile_adarms_per_token: bool = False  # Condition the modulation on the FM token's position.
     # Use the discrete PCA/HMM state as the tactile AdaLN-Zero condition.
     use_tactile_hmm: bool = False
     # Populated from dataset meta/hmm.json and saved with the policy for inference.
@@ -111,6 +128,13 @@ class SmolVLAConfig(PreTrainedConfig):
     fm_tactile_reads_vlm_tactile: bool = True
     # Action receivers read live FM tactile K/V in cross-attention layers.
     use_tactile_cross_attention: bool = False
+    # Project encoded tactile history directly into each FM cross-attention layer's K/V.
+    use_fm_tactile_kv_cache: bool = False
+    # Give FM self-attention layers their own projections of the same encoded history.
+    use_fm_tactile_kv_self_attention: bool = False
+    # Read tactile K/V in a separate residual cross-attention in every FM layer.
+    use_fm_tactile_serial_attention: bool = False
+    fm_tactile_kv_scope: Literal["ca0", "first_chunk", "all_actions"] = "ca0"
     # Action receivers read live FM tactile K/V in self-attention layers.
     use_tactile_self_attention: bool = True
     # Learn CFG strength from the final FM tactile hidden state. Training
@@ -131,6 +155,7 @@ class SmolVLAConfig(PreTrainedConfig):
     tactile_token_history_length: int = 1
     # Per-branch lengths; None preserves the legacy shared value above.
     fm_tactile_token_history_length: int | None = None
+    fm_tactile_token_history_stride: int = 1
     vlm_tactile_token_history_length: int | None = None
     tactile_feature_names: tuple[str, ...] = (
         "observation.tactile.left_marker",
@@ -277,12 +302,54 @@ class SmolVLAConfig(PreTrainedConfig):
             raise ValueError("observation_delay_zero_bypass requires delay AdaLN-Zero without noise AdaRMS")
         if self.use_tactile_adarms and not self.use_tactile:
             raise ValueError("use_tactile_adarms requires use_tactile=True")
+        if self.tactile_adarms_target not in ("all_tokens", "ca0", "first_chunk", "all_actions"):
+            raise ValueError("tactile_adarms_target must be all_tokens, ca0, first_chunk, or all_actions")
         if self.use_tactile_hmm and not self.use_tactile_adarms:
             raise ValueError("use_tactile_hmm requires use_tactile_adarms=True")
         if self.use_tactile_delta and not self.use_tactile:
             raise ValueError("use_tactile_delta requires use_tactile=True")
+        if self.use_tactile_current_only and not self.use_tactile:
+            raise ValueError("use_tactile_current_only requires use_tactile=True")
+        if self.use_tactile_current_only and self.use_tactile_delta:
+            raise ValueError("use_tactile_current_only and use_tactile_delta are mutually exclusive")
+        if self.use_tactile_mirror:
+            if not self.use_tactile:
+                raise ValueError("use_tactile_mirror requires use_tactile=True")
+            if not self.use_tactile_delta and self.tactile_normalization != "image_size":
+                raise ValueError(
+                    "Mirroring absolute tactile coordinates requires tactile_normalization='image_size'"
+                )
         if self.use_tactile_finger_tokens and not self.use_tactile:
             raise ValueError("use_tactile_finger_tokens requires use_tactile=True")
+        if self.use_fm_tactile_global_token and not self.use_fm_tactile_patch_tokens:
+            raise ValueError("use_fm_tactile_global_token requires use_fm_tactile_patch_tokens=True")
+        if self.fm_tactile_transformer_num_layers < 1:
+            raise ValueError("fm_tactile_transformer_num_layers must be positive")
+        if self.use_fm_tactile_transformer:
+            if not self.use_fm_tactile_patch_tokens:
+                raise ValueError("use_fm_tactile_transformer requires use_fm_tactile_patch_tokens=True")
+            if self.use_fm_tactile_global_token:
+                raise ValueError("FM tactile Transformer CLS and full-grid MLP tokens are mutually exclusive")
+        if self.fm_tactile_cls_attention != "bidirectional" and not self.use_fm_tactile_transformer:
+            raise ValueError("fm_tactile_cls_attention requires use_fm_tactile_transformer=True")
+        if self.fm_tactile_cls_injection != "joint_kv":
+            if not (self.use_fm_tactile_transformer and self.use_fm_tactile_kv_cache):
+                raise ValueError("CLS routing requires the FM tactile Transformer and patch K/V cache")
+            if self.use_fm_tactile_cls_suffix and self.use_fm_tactile_token:
+                raise ValueError("The CLS suffix route supplies its own FM tokens")
+            if self.fm_tactile_cls_injection == "adaln" and (
+                not self.use_tactile_adarms or self.use_tactile_hmm
+            ):
+                raise ValueError("CLS AdaLN requires use_tactile_adarms=True and use_tactile_hmm=False")
+        if self.use_fm_tactile_patch_tokens:
+            if not self.has_fm_tactile_history:
+                raise ValueError("FM tactile patches require FM tactile tokens or FM tactile K/V")
+            if not self.use_tactile_mirror or not (self.use_tactile_current_only or self.use_tactile_delta):
+                raise ValueError(
+                    "FM tactile patches require mirrored current coordinates or mirrored displacements"
+                )
+            if self.use_tactile_finger_tokens:
+                raise ValueError("FM tactile patches and separate finger tokens are mutually exclusive")
         if self.use_fm_tactile_token and not self.use_tactile:
             raise ValueError("use_fm_tactile_token requires use_tactile=True")
         if (self.use_fm_tactile_summary_token or self.fm_tactile_stop_gradient_to_vlm) and (
@@ -307,11 +374,27 @@ class SmolVLAConfig(PreTrainedConfig):
         ):
             raise ValueError("fm_tactile_reads_vlm_tactile requires both VLM and FM tactile tokens")
         if self.use_tactile_cross_attention and (
-            not self.use_fm_tactile_token or "cross" not in self.attention_mode
+            not (self.use_fm_tactile_token or self.use_fm_tactile_cls_suffix)
+            or "cross" not in self.attention_mode
         ):
             raise ValueError(
-                "use_tactile_cross_attention requires use_fm_tactile_token=True and cross attention"
+                "use_tactile_cross_attention requires FM tactile or CLS suffix tokens and cross attention"
             )
+        if self.use_fm_tactile_kv_cache and (not self.use_tactile or "cross" not in self.attention_mode):
+            raise ValueError("use_fm_tactile_kv_cache requires use_tactile=True and cross attention")
+        if self.use_fm_tactile_kv_self_attention and not self.use_fm_tactile_kv_cache:
+            raise ValueError("use_fm_tactile_kv_self_attention requires use_fm_tactile_kv_cache=True")
+        if self.use_fm_tactile_cls_kv_self_attention and (
+            self.fm_tactile_cls_injection != "cross_attention" or not self.use_fm_tactile_kv_self_attention
+        ):
+            raise ValueError(
+                "use_fm_tactile_cls_kv_self_attention requires fm_tactile_cls_injection='cross_attention' "
+                "and use_fm_tactile_kv_self_attention=True"
+            )
+        if self.use_fm_tactile_serial_attention and not self.use_fm_tactile_kv_cache:
+            raise ValueError("use_fm_tactile_serial_attention requires use_fm_tactile_kv_cache=True")
+        if self.fm_tactile_kv_scope not in ("ca0", "first_chunk", "all_actions"):
+            raise ValueError("fm_tactile_kv_scope must be ca0, first_chunk, or all_actions")
         if self.use_tactile_cfg_gate and not self.use_fm_tactile_token:
             raise ValueError("use_tactile_cfg_gate requires use_fm_tactile_token=True")
         if self.use_tactile_cfg_gate and not self.use_tactile_ca0:
@@ -336,9 +419,9 @@ class SmolVLAConfig(PreTrainedConfig):
         if self.use_tactile_cfg_gate and self.use_peft:
             raise ValueError("use_tactile_cfg_gate trains only the gate and does not support PEFT")
         has_tactile_tokens = self.use_fm_tactile_token or self.use_vlm_tactile_token
-        if self.use_tactile_tcn and not has_tactile_tokens:
+        if self.use_tactile_tcn and not (has_tactile_tokens or self.use_fm_tactile_kv_cache):
             raise ValueError(
-                "use_tactile_tcn requires use_fm_tactile_token=True or use_vlm_tactile_token=True"
+                "use_tactile_tcn requires FM tactile tokens, VLM tactile tokens, or FM tactile K/V cache"
             )
         if self.tactile_no_vlm_attention and not has_tactile_tokens:
             raise ValueError(
@@ -355,8 +438,10 @@ class SmolVLAConfig(PreTrainedConfig):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.fm_tactile_token_history_stride <= 0:
+            raise ValueError("fm_tactile_token_history_stride must be positive")
         if self.use_tactile_tcn:
-            for vlm, enabled in ((False, self.use_fm_tactile_token), (True, self.use_vlm_tactile_token)):
+            for vlm, enabled in ((False, self.has_fm_tactile_history), (True, self.use_vlm_tactile_token)):
                 if enabled and self.get_tactile_history_length(vlm=vlm) % 5:
                     branch = "VLM" if vlm else "FM"
                     raise ValueError(f"TCN {branch} tactile history length must be a multiple of 5")
@@ -378,6 +463,22 @@ class SmolVLAConfig(PreTrainedConfig):
                 "`use_delta_joint_actions_aloha` is used by SmolVLA for "
                 "Aloha real models. It is not ported yet in LeRobot."
             )
+
+    @property
+    def use_fm_tactile_cls_suffix(self) -> bool:
+        return self.fm_tactile_cls_injection == "token"
+
+    @property
+    def tactile_adarms_uses_ca0(self) -> bool:
+        return self.use_tactile_adarms and self.tactile_adarms_target == "ca0"
+
+    @property
+    def fm_tactile_kv_uses_ca0(self) -> bool:
+        return self.use_fm_tactile_kv_cache and self.fm_tactile_kv_scope == "ca0"
+
+    @property
+    def has_fm_tactile_history(self) -> bool:
+        return self.use_fm_tactile_token or self.use_fm_tactile_kv_cache
 
     def validate_features(self) -> None:
         if self.input_features is None:
@@ -457,15 +558,24 @@ class SmolVLAConfig(PreTrainedConfig):
         return list(range(-(self.n_obs_steps - 1), 1))
 
     @property
+    def fm_tactile_history_delta_indices(self) -> range:
+        stride = self.fm_tactile_token_history_stride
+        return range((1 - self.get_tactile_history_length()) * stride, 1, stride)
+
+    @property
+    def tactile_history_delta_indices(self) -> list[int]:
+        fm_indices = self.fm_tactile_history_delta_indices if self.has_fm_tactile_history else (0,)
+        if not self.use_vlm_tactile_token:
+            return list(fm_indices)
+        vlm_count = self.get_tactile_history_length(vlm=True) + max(
+            self.observation_delay_max_tokens,
+            self.observation_delay_max_chunks * self.streaming_chunk_size,
+        )
+        return sorted(set(fm_indices).union(range(1 - vlm_count, 1)))
+
+    @property
     def tactile_observation_delta_indices(self) -> list[int]:
-        count = self.get_tactile_history_length() if self.use_fm_tactile_token else 1
-        if self.use_vlm_tactile_token:
-            vlm_count = self.get_tactile_history_length(vlm=True) + max(
-                self.observation_delay_max_tokens,
-                self.observation_delay_max_chunks * self.streaming_chunk_size,
-            )
-            count = max(count, vlm_count)
-        indices = list(range(-(count - 1), 1))
+        indices = self.tactile_history_delta_indices
         if self.use_fm_tactile_summary_aux_loss:
             indices.extend(FM_TACTILE_SUMMARY_OFFSETS[1:])
         return indices

@@ -130,13 +130,18 @@ def _validate_tactile_mode(runner: PolicyRunner | ProcessStreamingRunner, infere
         "stream-head-mean-tactile-cfg",
     ):
         return
-    if not getattr(runner.policy.config, "use_fm_tactile_token", False):
-        raise ValueError(f"{inference_mode} requires use_fm_tactile_token=True")
-    if not getattr(runner.policy.config, "use_tactile_ca0", True):
+    config = runner.policy.config
+    adarms_ca0 = getattr(config, "tactile_adarms_uses_ca0", False)
+    kv_ca0 = getattr(config, "fm_tactile_kv_uses_ca0", False)
+    if not (getattr(config, "use_fm_tactile_token", False) or kv_ca0 or adarms_ca0):
+        raise ValueError(
+            f"{inference_mode} requires use_fm_tactile_token=True, tactile K/V CA0, or tactile AdaLN-Zero CA0"
+        )
+    if not (getattr(config, "use_tactile_ca0", True) or kv_ca0 or adarms_ca0):
         raise ValueError(
             f"{inference_mode} requires use_tactile_ca0=True; use stream or stream-head without CA0"
         )
-    if not getattr(runner.policy.config, "streaming", False) or not all(
+    if not getattr(config, "streaming", False) or not all(
         callable(getattr(runner, method, None)) for method in ("encode_prefix", "predict_from_prefix")
     ):
         raise ValueError(f"{inference_mode} requires split streaming inference")
@@ -197,12 +202,15 @@ class RuntimeSession:
                 raise ValueError("The checkpoint is missing tactile PCA/HMM parameters")
             self._tactile_hmm = TactileHMM(config.tactile_hmm_metadata)
         lengths = [1]
-        for branch, enabled in (("fm", "use_fm_tactile_token"), ("vlm", "use_vlm_tactile_token")):
-            if getattr(config, enabled, False):
+        fm_history = getattr(config, "use_fm_tactile_token", False) or getattr(
+            config, "use_fm_tactile_kv_cache", False
+        )
+        for branch, enabled in (("fm", fm_history), ("vlm", getattr(config, "use_vlm_tactile_token", False))):
+            if enabled:
                 value = getattr(config, f"{branch}_tactile_token_history_length", None)
-                lengths.append(
-                    int(getattr(config, "tactile_token_history_length", 1) if value is None else value)
-                )
+                length = int(getattr(config, "tactile_token_history_length", 1) if value is None else value)
+                stride = getattr(config, "fm_tactile_token_history_stride", 1) if branch == "fm" else 1
+                lengths.append(1 + (length - 1) * stride)
         self._tactile_history_length = max(lengths)
         self._tactile_history: deque[tuple[float, dict[str, np.ndarray]]] = deque(
             maxlen=self._tactile_history_length
@@ -424,8 +432,10 @@ class RuntimeSession:
             )
             self._tactile_hmm_posterior = self._tactile_hmm.update(emission, self._tactile_hmm_posterior)
             hmm_state = int(self._tactile_hmm_posterior.argmax())
-        enabled = getattr(config, "use_fm_tactile_token", False) or getattr(
-            config, "use_vlm_tactile_token", False
+        enabled = (
+            getattr(config, "use_fm_tactile_token", False)
+            or getattr(config, "use_fm_tactile_kv_cache", False)
+            or getattr(config, "use_vlm_tactile_token", False)
         )
         tactile = {
             name: np.array(value, copy=True)
