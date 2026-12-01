@@ -20,6 +20,7 @@ from lerobot.configs import PreTrainedConfig
 from lerobot.configs.types import FeatureType
 from lerobot.inference import ExecutionMode, FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.policies import get_policy_class, make_pre_post_processors
+from lerobot.policies.smolvla.configuration_smolvla import validate_streaming_window_size
 from lerobot.policies.smolvla.tactile_hmm import TactileHMM
 from lerobot.runtime_protocol import PROTOCOL_VERSION, read_message, write_message
 from lerobot.transport.protocol import Envelope, ErrorCode, MessageType
@@ -147,6 +148,37 @@ def _validate_tactile_mode(runner: PolicyRunner | ProcessStreamingRunner, infere
         raise ValueError(f"{inference_mode} requires split streaming inference")
 
 
+def _validate_streaming_options(
+    runner: PolicyRunner | ProcessStreamingRunner,
+    inference_mode: str,
+    cache_delay: int,
+    streaming_window_size: int | None,
+) -> None:
+    if streaming_window_size is None and inference_mode not in ("stream-head-cache", "stream-head-mean-ht"):
+        return
+    config = runner.policy.config
+    if not getattr(config, "streaming", False) or not all(
+        callable(getattr(runner, method, None)) for method in ("encode_prefix", "predict_from_prefix")
+    ):
+        option = "--streaming-window-size" if streaming_window_size is not None else inference_mode
+        raise ValueError(f"{option} requires split streaming inference")
+    if streaming_window_size is not None:
+        if not inference_mode.startswith("stream-head") or getattr(config, "type", None) != "smolvla":
+            raise ValueError("--streaming-window-size requires a SmolVLA stream-head inference mode")
+        validate_streaming_window_size(streaming_window_size, config.streaming_chunk_size)
+    if inference_mode == "stream-head-cache":
+        horizon = config.chunk_size
+        if type(cache_delay) is not int or not 0 <= cache_delay < horizon:
+            raise ValueError(f"cache_delay must be an integer in [0, {horizon})")
+
+
+def _validate_ema(runner: PolicyRunner | ProcessStreamingRunner, ema: float) -> None:
+    if not 0.0 <= ema < 1.0:
+        raise ValueError("ema must be in [0, 1)")
+    if ema and getattr(runner.policy.config, "type", None) != "smolvla":
+        raise ValueError("ema requires a SmolVLA checkpoint")
+
+
 class RuntimeSession:
     """Server-owned action queue and at-least-once action delivery."""
 
@@ -157,13 +189,18 @@ class RuntimeSession:
         *,
         streaming_horizon: int | None = None,
         streaming_watermark: int | None = None,
+        streaming_window_size: int | None = None,
         inference_mode: str = "stream",
         context_cfg_lambda: float = 0.1,
         tactile_cfg_lambda: float = 1.5,
+        cache_delay: int = 1,
+        ema: float = 0.0,
     ) -> None:
         if queue_size <= 0:
             raise ValueError("runtime_queue_size must be positive")
         _validate_tactile_mode(runner, inference_mode)
+        _validate_streaming_options(runner, inference_mode, cache_delay, streaming_window_size)
+        _validate_ema(runner, ema)
         self.runner = runner
         self.queue_size = queue_size
         self.actions: deque[np.ndarray] = deque()
@@ -175,15 +212,17 @@ class RuntimeSession:
             "diffusion",
             "stream",
             "stream-head",
+            "stream-head-cache",
             "stream-head-context-cfg",
             "stream-head-mean",
+            "stream-head-mean-ht",
             "stream-head-tactile",
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
         ):
             raise ValueError(
-                "inference_mode must be one of: diffusion, stream, stream-head, "
-                "stream-head-context-cfg, stream-head-mean, stream-head-tactile, "
+                "inference_mode must be one of: diffusion, stream, stream-head, stream-head-cache, "
+                "stream-head-context-cfg, stream-head-mean, stream-head-mean-ht, stream-head-tactile, "
                 "stream-head-tactile-cfg, stream-head-mean-tactile-cfg"
             )
         if context_cfg_lambda < 0 or not np.isfinite(context_cfg_lambda):
@@ -193,6 +232,9 @@ class RuntimeSession:
         self.inference_mode = inference_mode
         self.context_cfg_lambda = float(context_cfg_lambda)
         self.tactile_cfg_lambda = float(tactile_cfg_lambda)
+        self.cache_delay = cache_delay
+        self.ema = ema
+        self.streaming_window_size = streaming_window_size
         self.execution_id = 0
         config = runner.policy.config
         self._tactile_hmm = None
@@ -270,14 +312,19 @@ class RuntimeSession:
         elif self.execution_id - (self._prefix_execution_id or 0) >= self._refresh_after:
             self._schedule_prefix(observation, self.execution_id)
 
-        # ``stream-head`` advances on every control step. Ordinary ``stream``
-        # returns one complete execution chunk and advances the FM window when
-        # that chunk has been consumed.
+        # Advance the FM window after all actions from the previous group are consumed.
         if not self.actions:
             self._collect_prefix()
             if self._prefix_bundle is None:
                 self._collect_prefix(wait=True)
             prepared, prefix_cache = self._prefix_bundle
+            streaming_kwargs: dict[str, Any] = {**self._prefix_delay_kwargs()}
+            if self.inference_mode == "stream-head-cache":
+                streaming_kwargs["cache_delay"] = self.cache_delay
+            if self.ema:
+                streaming_kwargs["ema"] = self.ema
+            if self.streaming_window_size is not None:
+                streaming_kwargs["streaming_window_size"] = self.streaming_window_size
             chunk = self.runner.predict_from_prefix(
                 prepared,
                 prefix_cache,
@@ -285,16 +332,18 @@ class RuntimeSession:
                 inference_mode=self.inference_mode,
                 context_cfg_lambda=self.context_cfg_lambda,
                 tactile_cfg_lambda=self.tactile_cfg_lambda,
-                **self._prefix_delay_kwargs(),
+                **streaming_kwargs,
             )
             actions = chunk.canonical_actions.detach().cpu().numpy().astype(np.float32, copy=True)
             if actions.ndim != 2 or len(actions) == 0:
                 raise ValueError("Streaming policy returned an empty action horizon")
             if self.inference_mode == "stream":
-                block = int(getattr(self.runner.policy.config, "streaming_chunk_size", len(actions)))
-                self.actions.extend(actions[1 : min(block, len(actions))])
+                execution_steps = int(
+                    getattr(self.runner.policy.config, "streaming_chunk_size", len(actions))
+                )
             else:
-                self.actions.clear()
+                execution_steps = self.streaming_window_size or 1
+            self.actions.extend(actions[1:execution_steps])
             action = actions[0]
         else:
             action = self.actions.popleft()
@@ -397,6 +446,7 @@ class RuntimeSession:
                 observation,
                 mode=ExecutionMode.CHUNK,
                 inference_mode=inference_mode,
+                **({"ema": self.ema} if self.ema else {}),
             )
             actions = chunk.canonical_actions.detach().cpu().numpy().astype(np.float32, copy=True)
             if actions.ndim != 2 or len(actions) == 0:
@@ -471,11 +521,16 @@ class RuntimeServer:
         *,
         streaming_horizon: int | None = None,
         streaming_watermark: int | None = None,
+        streaming_window_size: int | None = None,
         inference_mode: str = "stream",
         context_cfg_lambda: float = 0.1,
         tactile_cfg_lambda: float = 1.5,
+        cache_delay: int = 1,
+        ema: float = 0.0,
     ) -> None:
         _validate_tactile_mode(runner, inference_mode)
+        _validate_streaming_options(runner, inference_mode, cache_delay, streaming_window_size)
+        _validate_ema(runner, ema)
         if tactile_cfg_lambda < 0 or not np.isfinite(tactile_cfg_lambda):
             raise ValueError("tactile_cfg_lambda must be finite and non-negative")
         self.runner = runner
@@ -484,9 +539,12 @@ class RuntimeServer:
         self.queue_size = queue_size
         self.streaming_horizon = streaming_horizon
         self.streaming_watermark = streaming_watermark
+        self.streaming_window_size = streaming_window_size
         self.inference_mode = inference_mode
         self.context_cfg_lambda = context_cfg_lambda
         self.tactile_cfg_lambda = tactile_cfg_lambda
+        self.cache_delay = cache_delay
+        self.ema = ema
         self._active_sessions: set[str] = set()
         self._connections: dict[asyncio.StreamWriter, asyncio.Task[Any]] = {}
 
@@ -538,9 +596,12 @@ class RuntimeServer:
                         self.queue_size,
                         streaming_horizon=self.streaming_horizon,
                         streaming_watermark=self.streaming_watermark,
+                        streaming_window_size=self.streaming_window_size,
                         inference_mode=self.inference_mode,
                         context_cfg_lambda=self.context_cfg_lambda,
                         tactile_cfg_lambda=self.tactile_cfg_lambda,
+                        cache_delay=self.cache_delay,
+                        ema=self.ema,
                     )
                 elif request.session_id != session_id:
                     raise ValueError("Runtime session ID changed on an active connection")
@@ -615,7 +676,7 @@ def main() -> None:
         "--streaming-horizon",
         type=int,
         default=None,
-        help="Sliding-window horizon for split VLM/FM streaming; defaults to policy.chunk_size.",
+        help="Horizon used to schedule VLM prefix refresh; defaults to policy.chunk_size.",
     )
     parser.add_argument(
         "--streaming-watermark",
@@ -624,19 +685,39 @@ def main() -> None:
         help="Refresh the VLM prefix after horizon-watermark actions; defaults to horizon-policy.streaming_chunk_size.",
     )
     parser.add_argument(
+        "--streaming-window-size",
+        type=int,
+        default=None,
+        help="Actions executed and positions shifted per stream-head FM step (1 to streaming_chunk_size, default 1).",
+    )
+    parser.add_argument(
         "--inference-mode",
         choices=(
             "diffusion",
             "stream",
             "stream-head",
+            "stream-head-cache",
             "stream-head-context-cfg",
             "stream-head-mean",
+            "stream-head-mean-ht",
             "stream-head-tactile",
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
         ),
         default="stream",
         help="Runtime action integration mode; diffusion forces ordinary full-chunk inference.",
+    )
+    parser.add_argument(
+        "--cache-delay",
+        type=int,
+        default=1,
+        help="Age of the same action token's cached vector field in control steps for stream-head-cache.",
+    )
+    parser.add_argument(
+        "--ema",
+        type=float,
+        default=0.0,
+        help="SmolVLA vector-field EMA decay in [0, 1). Defaults to 0 (disabled).",
     )
     parser.add_argument(
         "--context-cfg-lambda",
@@ -657,6 +738,8 @@ def main() -> None:
         help="Experiment: replace normalized tactile inputs with N(0,1) samples before FM encoding.",
     )
     args = parser.parse_args()
+    if not 0.0 <= args.ema < 1.0:
+        parser.error("--ema must be in [0, 1)")
     logging.basicConfig(
         level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s"
     )
@@ -680,9 +763,12 @@ def main() -> None:
             args.runtime_queue_size,
             streaming_horizon=args.streaming_horizon,
             streaming_watermark=args.streaming_watermark,
+            streaming_window_size=args.streaming_window_size,
             inference_mode=args.inference_mode,
             context_cfg_lambda=args.context_cfg_lambda,
             tactile_cfg_lambda=args.tactile_cfg_lambda,
+            cache_delay=args.cache_delay,
+            ema=args.ema,
         ).serve()
     )
 

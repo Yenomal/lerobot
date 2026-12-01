@@ -378,6 +378,16 @@ def test_euler_integrate_constant_velocity_is_exact():
     torch.testing.assert_close(out, noise - c, rtol=0, atol=1e-6)
 
 
+@pytest.mark.parametrize("fields,expected", [([2.0, 10.0, 14.0], -6.0), ([8.0, 0.0, 2.0], -5.0)])
+def test_euler_integrate_smooths_velocity_within_each_sample(fields, expected):
+    noise = torch.zeros(1, 2, 1)
+    steps = iter(fields)
+    actions = euler_integrate(
+        lambda x_t, _: torch.full_like(x_t, next(steps)), noise, num_steps=3, velocity_ema=0.5
+    )
+    torch.testing.assert_close(actions, torch.full_like(noise, expected))
+
+
 def _reference_pi0_loop(denoise_fn, noise, num_steps, rtc_enabled, rtc_processor, kw):
     """Verbatim structure of the historical pi0/pi05/smolvla sample_actions loop."""
     bsize = noise.shape[0]

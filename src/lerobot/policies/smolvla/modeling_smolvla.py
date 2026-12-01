@@ -88,7 +88,7 @@ from ..utils import (
     log_model_loading_keys,
     populate_queues,
 )
-from .configuration_smolvla import FM_TACTILE_SUMMARY_OFFSETS, SmolVLAConfig
+from .configuration_smolvla import FM_TACTILE_SUMMARY_OFFSETS, SmolVLAConfig, validate_streaming_window_size
 from .smolvlm_with_expert import SmolVLMWithExpertModel, TactileKVCache, cross_attention_position_ids
 from .tactile_cfg_logging import TactileCFGLambdaLogger
 from .tactile_hmm import TACTILE_HMM_RAW, TACTILE_HMM_STATE, TACTILE_HMM_STATES, TactileHMM
@@ -459,6 +459,9 @@ class SmolVLAPolicy(PreTrainedPolicy):
         prefix_cache: dict[str, Any],
         *,
         noise: Tensor | None = None,
+        cache_delay: int = 1,
+        ema: float = 0.0,
+        streaming_window_size: int | None = None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Run only FM denoising against a previously encoded VLM prefix."""
@@ -473,6 +476,9 @@ class SmolVLAPolicy(PreTrainedPolicy):
             prefix_cache,
             noise=noise,
             tactile_batch=batch,
+            cache_delay=cache_delay,
+            ema=ema,
+            streaming_window_size=streaming_window_size,
             **kwargs,
         )
         return self._postprocess_action_chunk(actions)
@@ -2908,6 +2914,10 @@ class VLAFlowMatching(nn.Module):
         prefix_cache: dict[str, Any],
         noise=None,
         tactile_batch=None,
+        *,
+        cache_delay: int = 1,
+        ema: float = 0.0,
+        streaming_window_size: int | None = None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Run only the FM/action denoising stage against a prefix cache."""
@@ -2915,6 +2925,9 @@ class VLAFlowMatching(nn.Module):
         past_key_values = prefix_cache["past_key_values"]
         bsize = prefix_pad_masks.shape[0]
         device = prefix_pad_masks.device
+        inference_mode = kwargs.get("inference_mode", "stream")
+        if streaming_window_size is not None and inference_mode in ("diffusion", "stream"):
+            raise ValueError("streaming_window_size requires a stream-head inference mode")
         if noise is None:
             noise = self.sample_noise((bsize, self.config.chunk_size, self.config.action_dim), device)
         else:
@@ -2926,15 +2939,16 @@ class VLAFlowMatching(nn.Module):
         observation_delay_tokens = kwargs.get(
             "observation_delay_tokens", prefix_cache.get("observation_delay_tokens")
         )
-        inference_mode = kwargs.get("inference_mode", "stream")
         context_cfg_lambda = float(kwargs.get("context_cfg_lambda", 0.1))
         tactile_cfg_lambda = float(kwargs.get("tactile_cfg_lambda", 1.5))
         if inference_mode not in (
             "diffusion",
             "stream",
             "stream-head",
+            "stream-head-cache",
             "stream-head-context-cfg",
             "stream-head-mean",
+            "stream-head-mean-ht",
             "stream-head-tactile",
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
@@ -2944,18 +2958,23 @@ class VLAFlowMatching(nn.Module):
             raise ValueError("context_cfg_lambda must be finite and non-negative")
         if tactile_cfg_lambda < 0 or not math.isfinite(tactile_cfg_lambda):
             raise ValueError("tactile_cfg_lambda must be finite and non-negative")
+        if not 0.0 <= ema < 1.0:
+            raise ValueError("ema must be in [0, 1)")
         if inference_mode == "stream":
             return self.stream_step_from_prefix(
                 prefix_cache,
                 tactile_batch=tactile_batch,
                 noise=noise,
+                ema=ema,
                 observation_delay_chunks=observation_delay_chunks,
                 observation_delay_tokens=observation_delay_tokens,
             )
         if inference_mode in (
             "stream-head",
+            "stream-head-cache",
             "stream-head-context-cfg",
             "stream-head-mean",
+            "stream-head-mean-ht",
             "stream-head-tactile",
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
@@ -2967,6 +2986,9 @@ class VLAFlowMatching(nn.Module):
                 inference_mode=inference_mode,
                 context_cfg_lambda=context_cfg_lambda,
                 tactile_cfg_lambda=tactile_cfg_lambda,
+                cache_delay=cache_delay,
+                ema=ema,
+                streaming_window_size=streaming_window_size,
                 observation_delay_chunks=observation_delay_chunks,
                 observation_delay_tokens=observation_delay_tokens,
             )
@@ -2991,6 +3013,7 @@ class VLAFlowMatching(nn.Module):
             ),
             noise,
             self.config.num_steps,
+            velocity_ema=ema,
             rtc_processor=self.rtc_processor,
             rtc_enabled=self._rtc_enabled(),
             inference_delay=kwargs.get("inference_delay"),
@@ -3006,12 +3029,21 @@ class VLAFlowMatching(nn.Module):
         if lambda_logger is not None:
             lambda_logger.reset_session()
 
+    @staticmethod
+    def _smooth_stream_velocity(velocity: Tensor, previous: Tensor | None, shift: int, ema: float) -> Tensor:
+        """Match the previous EMA to surviving tokens, seeding new tokens with their own fields."""
+        if previous is None:
+            return velocity
+        overlap = velocity[:, :-shift].lerp(previous[:, shift:].to(velocity.dtype), ema)
+        return torch.cat([overlap, velocity[:, -shift:]], dim=1)
+
     def stream_step_from_prefix(
         self,
         prefix_cache: dict[str, Any],
         *,
         tactile_batch=None,
         noise: Tensor | None = None,
+        ema: float = 0.0,
         observation_delay_chunks=None,
         observation_delay_tokens=None,
     ) -> Tensor:
@@ -3041,6 +3073,7 @@ class VLAFlowMatching(nn.Module):
         tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
         tactile_kv_cache: TactileKVCache = {}
         tactile_condition = self._encode_tactile_adarms(tactile_batch, tactile_embedding)
+        next_state = {}
         if not valid_state:
             if noise is None:
                 noise = self.sample_noise((bsize, horizon, self.config.action_dim), device)
@@ -3061,6 +3094,7 @@ class VLAFlowMatching(nn.Module):
                 ),
                 noise,
                 self.config.num_steps,
+                **({"velocity_ema": ema} if ema else {}),
             )
             timestep_window = self._streaming_timestep_schedule(device=device, dtype=torch.float32)
             # Keep the first execution chunk clean. The model-facing future
@@ -3079,7 +3113,7 @@ class VLAFlowMatching(nn.Module):
             # FM call, so the model always sees exactly H future tokens.
             model_actions = action_window[:, block:]
             timestep_window = self._streaming_timestep_schedule(device=device, dtype=action_window.dtype)
-            raw_velocity = self.denoise_step(
+            velocity = self.denoise_step(
                 prefix_pad_masks=prefix_pad_masks,
                 past_key_values=prefix_cache["past_key_values"],
                 x_t=model_actions,
@@ -3092,30 +3126,31 @@ class VLAFlowMatching(nn.Module):
                 inference_mode="stream",
                 apply_head_guidance=False,
             )
+            if ema:
+                velocity = self._smooth_stream_velocity(velocity, state.get("ema_velocity"), block, ema)
+                next_state["ema_velocity"] = velocity.detach()
             # Clean the complete outgoing chunk, then transport each future
             # chunk by the timestep difference caused by the block shift.
-            outgoing = (
-                model_actions[:, :block] - timestep_window[:block][None, :, None] * raw_velocity[:, :block]
-            )
+            outgoing = model_actions[:, :block] - timestep_window[:block][None, :, None] * velocity[:, :block]
             future = (
                 model_actions[:, block:]
                 + (timestep_window[:-block][None, :, None] - timestep_window[block:][None, :, None])
-                * raw_velocity[:, block:]
+                * velocity[:, block:]
             )
             fresh_noise = self.sample_noise((bsize, block, self.config.action_dim), device)
             action_window = torch.cat([outgoing, future, fresh_noise], dim=1)
-        self._stream_state = {
-            "action_window": action_window.detach(),
-        }
-        # Keep the policy contract at the configured prediction horizon. The
+        next_state["action_window"] = action_window.detach()
+        self._stream_state = next_state
+        # Return the prediction horizon without the extra internal block. The
         # Runtime consumes only the first execution chunk and queues its
         # remaining actions; future positions stay internal diffusion state.
         return action_window[:, :horizon]
 
     def _streaming_timestep_schedule(self, *, device, dtype) -> Tensor:
         """Return the deterministic equal-width token-wise stream schedule."""
-        block = self.config.streaming_chunk_size if self.config.streaming else self.config.chunk_size
-        num_chunks, remainder = divmod(int(self.config.chunk_size), int(block))
+        horizon = self.config.chunk_size
+        block = self.config.streaming_chunk_size if self.config.streaming else horizon
+        num_chunks, remainder = divmod(horizon, block)
         if remainder:
             raise ValueError("chunk_size must be divisible by streaming_chunk_size for head streaming")
         chunk_time = (torch.arange(num_chunks, device=device, dtype=dtype) + 1.0) / num_chunks
@@ -3130,25 +3165,33 @@ class VLAFlowMatching(nn.Module):
         inference_mode: str = "stream-head",
         context_cfg_lambda: float = 0.1,
         tactile_cfg_lambda: float = 1.5,
+        cache_delay: int = 1,
+        ema: float = 0.0,
+        streaming_window_size: int | None = None,
         observation_delay_chunks=None,
         observation_delay_tokens=None,
     ) -> Tensor:
-        """Advance each chunk head while carrying field history with tokens.
+        """Advance the first group of each chunk while carrying field history with tokens.
 
         The action window is indexed by position (``v0``, ``v1``, ...), while
         ``history`` is attached to the action token currently occupying that
-        position. On every control step the window shifts left, so a token's
-        saved fields move with it. When a token reaches a chunk head, its
-        current field is combined with its own saved fields from the preceding
-        positions in that chunk.
+        position. Each call shifts by the number of actions returned for execution,
+        so a token's saved fields move with it. The cache mode selects a
+        field from exactly ``cache_delay`` steps ago, falling back to the
+        current field until that token has enough history. The head-tail mean
+        uses the current field and the field recorded at the tail of the current
+        chunk. Mean and context CFG use all available preceding positions in
+        that chunk.
 
         Tactile modes change only position zero using the current CA0 field.
         History always stores raw A fields, before either mean or CFG guidance.
         """
         if inference_mode not in (
             "stream-head",
+            "stream-head-cache",
             "stream-head-context-cfg",
             "stream-head-mean",
+            "stream-head-mean-ht",
             "stream-head-tactile",
             "stream-head-tactile-cfg",
             "stream-head-mean-tactile-cfg",
@@ -3185,7 +3228,26 @@ class VLAFlowMatching(nn.Module):
         device = prefix_pad_masks.device
         horizon = self.config.chunk_size
         block = self.config.streaming_chunk_size if self.config.streaming else horizon
-        history_length = max(block - 1, 0)
+        shift = 1 if streaming_window_size is None else streaming_window_size
+        if streaming_window_size is not None:
+            if not self.config.streaming:
+                raise ValueError("streaming_window_size requires streaming inference")
+            validate_streaming_window_size(shift, block)
+            if inference_mode == "stream-head" and shift == block:
+                return self.stream_step_from_prefix(
+                    prefix_cache,
+                    tactile_batch=tactile_batch,
+                    noise=noise,
+                    ema=ema,
+                    observation_delay_chunks=observation_delay_chunks,
+                    observation_delay_tokens=observation_delay_tokens,
+                )
+        if inference_mode == "stream-head-cache":
+            if type(cache_delay) is not int or not 0 <= cache_delay < horizon:
+                raise ValueError(f"cache_delay must be an integer in [0, {horizon})")
+        else:
+            cache_delay = 0
+        history_length = max(block - 1, cache_delay)
         state = self._stream_head_state
         valid_state = (
             state is not None
@@ -3217,12 +3279,10 @@ class VLAFlowMatching(nn.Module):
                 ),
                 noise,
                 self.config.num_steps,
+                **({"velocity_ema": ema} if ema else {}),
             )
-            timestep_window = (
-                self._streaming_timestep_schedule(device=device, dtype=torch.float32)[None, :]
-                .expand(bsize, -1)
-                .clone()
-            )
+            schedule = self._streaming_timestep_schedule(device=device, dtype=torch.float32)
+            timestep_window = schedule[None, :].expand(bsize, -1).clone()
             action_window = (
                 timestep_window[..., None] * noise + (1.0 - timestep_window[..., None]) * clean_actions
             )
@@ -3233,34 +3293,23 @@ class VLAFlowMatching(nn.Module):
             )
             history_valid = torch.zeros((bsize, horizon, history_length), dtype=torch.bool, device=device)
         else:
-            action_window = state["action_window"][:, 1:].clone()
-            timestep_window = state["timestep_window"][:, 1:].clone()
-            history = state["history"][:, 1:].clone()
-            history_valid = state["history_valid"][:, 1:].clone()
-            fresh_noise = self.sample_noise((bsize, 1, self.config.action_dim), device)
+            action_window = state["action_window"][:, shift:]
+            timestep_window = state["timestep_window"][:, shift:]
+            history = state["history"][:, :, :0]
+            history_valid = state["history_valid"][:, :, :0]
+            fresh_noise = self.sample_noise((bsize, shift, self.config.action_dim), device)
             action_window = torch.cat([action_window, fresh_noise], dim=1)
             timestep_window = torch.cat(
-                [timestep_window, torch.ones((bsize, 1), dtype=timestep_window.dtype, device=device)], dim=1
+                [timestep_window, torch.ones((bsize, shift), dtype=timestep_window.dtype, device=device)],
+                dim=1,
             )
             if history_length:
-                history = torch.cat(
-                    [
-                        history,
-                        torch.zeros(
-                            (bsize, 1, history_length, action_window.shape[-1]),
-                            dtype=history.dtype,
-                            device=device,
-                        ),
-                    ],
-                    dim=1,
-                )
-                history_valid = torch.cat(
-                    [
-                        history_valid,
-                        torch.zeros((bsize, 1, history_length), dtype=torch.bool, device=device),
-                    ],
-                    dim=1,
-                )
+                # Each prior FM field ages by `shift` control steps. Stub out
+                # the skipped steps and the newly injected tokens as invalid.
+                gap = shift - 1
+                history_pad = history_length - state["history"].shape[2] - gap
+                history = F.pad(state["history"][:, shift:], (0, 0, history_pad, gap, 0, shift))
+                history_valid = F.pad(state["history_valid"][:, shift:], (history_pad, gap, 0, shift))
 
         if valid_state:
             tactile_embedding = self._encode_tactile(tactile_batch) if tactile_batch is not None else None
@@ -3291,29 +3340,34 @@ class VLAFlowMatching(nn.Module):
             raw_velocity = denoise_result
             tactile_velocity = None
 
-        head_indices = torch.arange(0, horizon, block, device=device)
+        heads = torch.arange(0, horizon, block, device=device)
+        head_indices = (heads[:, None] + torch.arange(shift, device=device)).flatten()
         current_heads = raw_velocity[:, head_indices]
         tactile_head = tactile_velocity[:, None, :] if tactile_velocity is not None else None
-        if history_length:
-            # Use only fields recorded before the current position. The
-            # current ``v_h(A)`` is added after guidance is computed.
+        guided_heads = current_heads.clone()
+        mean_mode = inference_mode in ("stream-head-mean", "stream-head-mean-tactile-cfg")
+        head_tail_mean = inference_mode == "stream-head-mean-ht"
+        tail_delay = block - 1 - head_indices.remainder(block)
+        if cache_delay or (head_tail_mean and history_length):
+            delay = tail_delay if head_tail_mean else torch.full_like(head_indices, cache_delay)
+            history_index = -delay.clamp(min=1)
+            cached_heads = history[:, head_indices, history_index]
+            cached_valid = history_valid[:, head_indices, history_index] & (delay > 0)
+            if head_tail_mean:
+                cached_heads = 0.5 * (current_heads + cached_heads)
+            guided_heads = torch.where(cached_valid.unsqueeze(-1), cached_heads, current_heads)
+        elif history_length and (mean_mode or inference_mode == "stream-head-context-cfg"):
             head_history = history[:, head_indices]
-            head_valid = history_valid[:, head_indices]
+            ages = torch.arange(history_length, 0, -1, device=device)
+            head_valid = history_valid[:, head_indices] & (ages <= tail_delay[:, None])
             history_sum = (head_history * head_valid.unsqueeze(-1).to(head_history.dtype)).sum(dim=2)
             history_count = head_valid.sum(dim=2, keepdim=True).to(current_heads.dtype)
-        else:
-            history_sum = torch.zeros_like(current_heads)
-            history_count = torch.zeros(
-                (*current_heads.shape[:2], 1), dtype=current_heads.dtype, device=device
-            )
-
-        if inference_mode in ("stream-head-mean", "stream-head-mean-tactile-cfg"):
-            count = history_count + 1.0
-            guided_heads = (history_sum + current_heads) / count
-        elif inference_mode == "stream-head-context-cfg":
-            guided_heads = current_heads + context_cfg_lambda * (history_sum - history_count * current_heads)
-        else:
-            guided_heads = current_heads.clone()
+            if mean_mode:
+                guided_heads = (history_sum + current_heads) / (history_count + 1.0)
+            else:
+                guided_heads = current_heads + context_cfg_lambda * (
+                    history_sum - history_count * current_heads
+                )
 
         if tactile_mode:
             assert tactile_head is not None
@@ -3321,6 +3375,15 @@ class VLAFlowMatching(nn.Module):
                 guided_heads[:, :1] = tactile_head
             else:
                 guided_heads[:, :1] += cfg_strength * (tactile_head - current_heads[:, :1])
+
+        next_state = {}
+        if ema:
+            velocity = raw_velocity.clone()
+            velocity[:, head_indices] = guided_heads
+            previous = state.get("ema_velocity") if valid_state else None
+            velocity = self._smooth_stream_velocity(velocity, previous, shift, ema)
+            guided_heads = velocity[:, head_indices]
+            next_state["ema_velocity"] = velocity.detach()
 
         num_chunks = max(1, math.ceil(horizon / block))
         head_timesteps = timestep_window[:, head_indices]
@@ -3340,6 +3403,7 @@ class VLAFlowMatching(nn.Module):
                 dim=2,
             )
         self._stream_head_state = {
+            **next_state,
             "action_window": action_window.detach(),
             "timestep_window": timestep_window.detach(),
             "history": history.detach(),
@@ -3403,6 +3467,8 @@ class VLAFlowMatching(nn.Module):
         lang_masks,
         state,
         noise=None,
+        *,
+        ema: float = 0.0,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
@@ -3432,7 +3498,7 @@ class VLAFlowMatching(nn.Module):
             tactile_batch=tactile_batch,
         )
         return self.sample_actions_from_prefix(
-            prefix_cache, noise=noise, tactile_batch=tactile_batch, **kwargs
+            prefix_cache, noise=noise, tactile_batch=tactile_batch, ema=ema, **kwargs
         )
 
     def denoise_step(

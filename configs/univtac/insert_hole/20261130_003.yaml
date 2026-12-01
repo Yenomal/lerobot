@@ -1,0 +1,21 @@
+schema_version: 1
+extends: base.yaml
+
+exp_name: "20261130_002"
+scripts: "stream: delay 5 observation, horizon 50, stream chunk size 1, 50 denoising steps"
+
+policy:
+  streaming: true
+  streaming_attention_mode: bidirectional
+  chunk_size: 50
+  n_action_steps: 50
+  streaming_chunk_size: 1
+  n_obs_steps: 21
+  observation_delay_max_tokens: 20
+  use_observation_delay_adaln_zero: true
+  num_steps: 50
+
+steps: 40000
+log_freq: 100
+save_freq: 40000
+scheduler_steps: 40000

@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from lerobot.policies import PreTrainedPolicy, validate_trained_rtc_horizon
+from lerobot.policies import ChunkPolicySpec, PreTrainedPolicy, validate_trained_rtc_horizon
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     NormalizerProcessorStep,
@@ -273,12 +273,18 @@ class PolicyRunner:
         canonical_continuation: torch.Tensor | None = None,
         provenance: ActionProvenance | None = None,
         inference_mode: str | None = None,
+        ema: float = 0.0,
     ) -> ActionChunk:
         """Preprocess a fresh snapshot and return a validated canonical action chunk."""
         mode = ExecutionMode(mode)
         if mode not in self.capabilities.modes:
             raise ValueError(f"Execution mode {mode.value!r} was not enabled by this deployment.")
         prepared = self._prepare_observation(observation)
+        policy_kwargs: dict[str, Any] = {}
+        if inference_mode is not None:
+            policy_kwargs["inference_mode"] = inference_mode
+        if ema:
+            policy_kwargs["ema"] = ema
         return self._predict_prepared(
             prepared,
             observation=observation,
@@ -287,7 +293,7 @@ class PolicyRunner:
             model_continuation=model_continuation,
             canonical_continuation=canonical_continuation,
             provenance=provenance,
-            policy_kwargs=None if inference_mode is None else {"inference_mode": inference_mode},
+            policy_kwargs=policy_kwargs or None,
         )
 
     def encode_prefix(self, observation: ObservationSnapshot) -> tuple[dict[str, Any], Any]:
@@ -308,6 +314,9 @@ class PolicyRunner:
         inference_mode: str = "stream",
         context_cfg_lambda: float = 0.1,
         tactile_cfg_lambda: float = 1.5,
+        cache_delay: int = 1,
+        ema: float = 0.0,
+        streaming_window_size: int | None = None,
         observation_delay_tokens: int | None = None,
         observation_delay_chunks: int | None = None,
     ) -> ActionChunk:
@@ -327,17 +336,32 @@ class PolicyRunner:
             fm_prepared["observation_delay_chunks"] = torch.tensor(
                 [observation_delay_chunks], dtype=torch.long
             )
+        spec = self._policy_spec
+        window_kwargs = {}
+        if streaming_window_size is not None:
+            window_kwargs["streaming_window_size"] = streaming_window_size
+            spec = replace(spec, execution_steps=streaming_window_size)
+        elif (
+            inference_mode == "stream"
+            and self.policy.config.type == "smolvla"
+            and self.policy.config.streaming
+        ):
+            spec = replace(spec, execution_steps=self.policy.config.streaming_chunk_size)
         return self._predict_prepared(
             fm_prepared,
             observation=observation,
             mode=ExecutionMode.CHUNK,
             provenance=provenance,
+            spec=spec,
             predictor=lambda batch: predictor(
                 batch,
                 prefix_cache,
                 inference_mode=inference_mode,
                 context_cfg_lambda=context_cfg_lambda,
                 tactile_cfg_lambda=tactile_cfg_lambda,
+                **({"cache_delay": cache_delay} if inference_mode == "stream-head-cache" else {}),
+                **({"ema": ema} if ema else {}),
+                **window_kwargs,
             ),
         )
 
@@ -353,6 +377,7 @@ class PolicyRunner:
         provenance: ActionProvenance | None = None,
         predictor=None,
         policy_kwargs: dict[str, Any] | None = None,
+        spec: ChunkPolicySpec | None = None,
     ) -> ActionChunk:
         started = time.perf_counter()
         with chunk_inference_context(mode):
@@ -361,7 +386,7 @@ class PolicyRunner:
                 self.policy,
                 self.postprocessor,
                 prepared,
-                spec=self._policy_spec,
+                spec=self._policy_spec if spec is None else spec,
                 mode=mode,
                 canonical_action_dim=self.capabilities.action_feature.shape[0],
                 model_action_dim=self._model_action_dim,

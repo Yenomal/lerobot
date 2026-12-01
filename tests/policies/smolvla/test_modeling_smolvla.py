@@ -384,6 +384,99 @@ def test_stream_head_history_follows_action_token_through_window():
     assert result[0, 0, 0].item() == pytest.approx(-2.0)
 
 
+@pytest.mark.parametrize("cache_delay", [0, 1, 2, 5])
+def test_stream_head_cache_selects_the_same_tokens_field_at_the_exact_delay(monkeypatch, cache_delay):
+    model = object.__new__(VLAFlowMatching)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        chunk_size=10, streaming=True, streaming_chunk_size=5, action_dim=1, num_steps=1
+    )
+    model.reset_stream_head_state()
+    model.sample_noise = lambda shape, device: torch.zeros(shape, device=device)
+    monkeypatch.setattr(
+        "lerobot.policies.smolvla.modeling_smolvla.euler_integrate", lambda _, noise, __: noise
+    )
+    prefix = {"prefix_pad_masks": torch.ones(1, 1, dtype=torch.bool), "past_key_values": None}
+    head_indices = torch.tensor([0, 5])
+    inputs = []
+
+    def fake_denoise(*, x_t, timestep, **kwargs):
+        fields = 100 * len(inputs) + torch.arange(1, 11, dtype=x_t.dtype)
+        inputs.append((x_t.clone(), timestep.clone()))
+        return fields.reshape(1, 10, 1)
+
+    model.denoise_step = fake_denoise
+    for step in range(8):
+        actions = model.sample_actions_from_prefix(
+            prefix, inference_mode="stream-head-cache", cache_delay=cache_delay
+        )
+        fields = [
+            100 * (step - cache_delay) + head + cache_delay + 1
+            if step >= cache_delay and head + cache_delay < 10
+            else 100 * step + head + 1
+            for head in head_indices.tolist()
+        ]
+        x_t, timestep = inputs[-1]
+        dt = timestep[0, head_indices].clamp(max=0.5)
+        torch.testing.assert_close(
+            actions[0, head_indices, 0], x_t[0, head_indices, 0] - dt * torch.tensor(fields)
+        )
+
+    model.reset_stream_head_state()
+    actions = model.sample_actions_from_prefix(
+        prefix, inference_mode="stream-head-cache", cache_delay=cache_delay
+    )
+    torch.testing.assert_close(actions[0, head_indices, 0], -0.5 * torch.tensor([801, 806]))
+
+
+@pytest.mark.parametrize("ema", [0.0, 0.5])
+def test_stream_head_mean_ht_averages_head_and_tail_after_warmup(monkeypatch, ema):
+    model = object.__new__(VLAFlowMatching)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        chunk_size=10, streaming=True, streaming_chunk_size=5, action_dim=1, num_steps=1
+    )
+    model.reset_stream_head_state()
+    model.sample_noise = lambda shape, device: torch.zeros(shape, device=device)
+    monkeypatch.setattr(
+        "lerobot.policies.smolvla.modeling_smolvla.euler_integrate", lambda _, noise, __, **kwargs: noise
+    )
+    prefix = {"prefix_pad_masks": torch.ones(1, 1, dtype=torch.bool), "past_key_values": None}
+    fields = torch.arange(50, dtype=torch.float32).reshape(5, 1, 10, 1)
+    fields[1:4] += 100
+    predictions = iter(fields)
+    model.denoise_step = lambda **kwargs: next(predictions)
+
+    # At t=4, heads 0 and 5 pair fields 40 and 45 with fields 4 and 9 from t=0.
+    if ema:
+        expected_fields = [[0, 5], [55.5, 60.5], [88.25, 93.25], [109.625, 114.625], [66.3125, 71.3125]]
+    else:
+        expected_fields = [[0, 5], [110, 115], [120, 125], [130, 135], [22, 27]]
+    for expected in torch.tensor(expected_fields):
+        actions = model.sample_actions_from_prefix(
+            prefix, inference_mode="stream-head-mean-ht", cache_delay=2, ema=ema
+        )
+        torch.testing.assert_close(actions[0, [0, 5], 0], -0.5 * expected)
+
+
+def test_stream_ema_tracks_surviving_tokens_across_block_shifts():
+    model = object.__new__(VLAFlowMatching)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        chunk_size=4, streaming=True, streaming_chunk_size=2, action_dim=1, num_steps=1
+    )
+    model.reset_stream_head_state()
+    model.sample_noise = lambda shape, device: torch.zeros(shape, device=device)
+    prefix = {"prefix_pad_masks": torch.ones(1, 1, dtype=torch.bool), "past_key_values": None}
+    fields = iter(torch.tensor([[0, 0, 0, 0], [2, 4, 6, 8], [10, 12, 14, 16]]).float())
+    model.denoise_step = lambda **kwargs: next(fields).reshape(1, 4, 1)
+
+    for _ in range(3):
+        actions = model.sample_actions_from_prefix(prefix, inference_mode="stream", ema=0.5)
+
+    torch.testing.assert_close(actions[0, :, 0], torch.tensor([-7.0, -9.0, -7.0, -8.0]))
+
+
 def test_stream_uses_master_style_future_window_without_ready_chunk(monkeypatch):
     config = SimpleNamespace(
         chunk_size=10,
@@ -420,6 +513,61 @@ def test_stream_uses_master_style_future_window_without_ready_chunk(monkeypatch)
     assert model._stream_state["action_window"].shape == (1, 15, 1)
     model.stream_step_from_prefix(prefix)
     assert seen_lengths == [10]
+
+
+@pytest.mark.parametrize("cache_delay", [1, 3])
+def test_stream_head_advances_three_positions_per_forward(monkeypatch, cache_delay):
+    model = object.__new__(VLAFlowMatching)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        chunk_size=10, streaming=True, streaming_chunk_size=5, action_dim=1, num_steps=1
+    )
+    model.reset_stream_head_state()
+    model.sample_noise = lambda shape, device: torch.zeros(shape, device=device)
+    monkeypatch.setattr(
+        "lerobot.policies.smolvla.modeling_smolvla.euler_integrate", lambda _, noise, __: noise
+    )
+    prefix = {"prefix_pad_masks": torch.ones(1, 1, dtype=torch.bool), "past_key_values": None}
+    inputs = []
+
+    def denoise(*, x_t, timestep, **kwargs):
+        inputs.append((x_t.clone(), timestep.clone()))
+        return torch.arange(10, dtype=x_t.dtype).reshape(1, 10, 1) + 10 * (len(inputs) - 1)
+
+    model.denoise_step = denoise
+    options = {"inference_mode": "stream-head-cache", "streaming_window_size": 3, "cache_delay": cache_delay}
+    first = model.sample_actions_from_prefix(prefix, **options)
+    torch.testing.assert_close(first[0, :, 0], torch.tensor([0, -0.5, -1, 0, 0, -2.5, -3, -3.5, 0, 0]))
+    second = model.sample_actions_from_prefix(prefix, **options)
+    assert len(inputs) == 2
+    torch.testing.assert_close(inputs[1][0][:, :-3], first[:, 3:])
+    torch.testing.assert_close(model._stream_head_state["timestep_window"][:, :3], torch.zeros(1, 3))
+    fields = torch.tensor([3.0, 4.0, 5.0]) if cache_delay == 3 else torch.tensor([10.0, 11.0, 12.0])
+    torch.testing.assert_close(second[0, :3, 0], first[0, 3:6, 0] - 0.5 * fields)
+
+
+def test_stream_head_full_step_matches_stream_including_startup():
+    model = object.__new__(VLAFlowMatching)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        chunk_size=10, streaming=True, streaming_chunk_size=5, action_dim=1, num_steps=2
+    )
+    model.denoise_step = lambda *, x_t, **kwargs: 2 * x_t + 1
+    prefix = {"prefix_pad_masks": torch.ones(1, 1, dtype=torch.bool), "past_key_values": None}
+    results = []
+    for options in (
+        {"inference_mode": "stream"},
+        {"inference_mode": "stream-head", "streaming_window_size": 5},
+    ):
+        model.reset_stream_head_state()
+        generator = torch.Generator().manual_seed(42)
+        model.sample_noise = lambda shape, device, rng=generator: torch.randn(
+            shape, device=device, generator=rng
+        )
+        results.append(
+            torch.stack([model.sample_actions_from_prefix(prefix, ema=0.6, **options) for _ in range(3)])
+        )
+    torch.testing.assert_close(*results, rtol=0, atol=0)
 
 
 def test_streaming_timestep_schedule_repeats_chunk_times():

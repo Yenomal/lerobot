@@ -133,6 +133,9 @@ def _worker_request(
             if loaded is None or loaded[0] != cache_id:
                 raise ValueError("FM prefix cache is not loaded; submit the cache before reusing its ID")
             _, fm_cache = loaded
+        streaming_kwargs = {
+            key: request[key] for key in ("cache_delay", "ema", "streaming_window_size") if key in request
+        }
         result = session.predict_from_prefix(
             {},
             fm_cache,
@@ -142,6 +145,7 @@ def _worker_request(
             tactile_cfg_lambda=float(request["tactile_cfg_lambda"]),
             observation_delay_tokens=request.get("observation_delay_tokens"),
             observation_delay_chunks=request.get("observation_delay_chunks"),
+            **streaming_kwargs,
         )
         fm_caches[session_id] = (cache_id, fm_cache)
         return {"actions": result.canonical_actions.cpu().numpy()}
@@ -251,9 +255,11 @@ class ProcessStreamingRunner:
             prepared,
             cache,
             observation=observation,
-            inference_mode=kwargs.get("inference_mode", "stream"),
+            inference_mode=kwargs.get("inference_mode") or "stream",
             context_cfg_lambda=float(kwargs.get("context_cfg_lambda", 0.1)),
             tactile_cfg_lambda=float(kwargs.get("tactile_cfg_lambda", 1.5)),
+            cache_delay=kwargs.get("cache_delay", 1),
+            ema=kwargs.get("ema", 0.0),
         )
 
     def predict_from_prefix(
@@ -265,6 +271,9 @@ class ProcessStreamingRunner:
         inference_mode: str,
         context_cfg_lambda: float,
         tactile_cfg_lambda: float = 1.5,
+        cache_delay: int = 1,
+        ema: float = 0.0,
+        streaming_window_size: int | None = None,
         observation_delay_tokens: int | None = None,
         observation_delay_chunks: int | None = None,
     ) -> ActionChunk:
@@ -287,6 +296,12 @@ class ProcessStreamingRunner:
             "observation_delay_tokens": observation_delay_tokens,
             "observation_delay_chunks": observation_delay_chunks,
         }
+        if inference_mode == "stream-head-cache":
+            request["cache_delay"] = cache_delay
+        if ema:
+            request["ema"] = ema
+        if streaming_window_size is not None:
+            request["streaming_window_size"] = streaming_window_size
         if new_prefix:
             request["cache"] = prefix_cache
         with self._fm_lock:

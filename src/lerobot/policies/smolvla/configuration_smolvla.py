@@ -26,6 +26,12 @@ from ..rtc.configuration_rtc import RTCConfig
 FM_TACTILE_SUMMARY_OFFSETS = (0, 5, 10, 15)
 
 
+def validate_streaming_window_size(window_size: int, streaming_chunk_size: int) -> None:
+    """Check the number of head positions integrated per FM invocation."""
+    if type(window_size) is not int or not 1 <= window_size <= streaming_chunk_size:
+        raise ValueError(f"streaming_window_size must be an integer in [1, {streaming_chunk_size}]")
+
+
 @PreTrainedConfig.register_subclass("smolvla")
 @dataclass
 class SmolVLAConfig(PreTrainedConfig):

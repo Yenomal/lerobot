@@ -262,6 +262,7 @@ def euler_integrate(
     step_aware: bool = False,
     time_grid: Tensor | None = None,
     velocity_scale: Tensor | None = None,
+    velocity_ema: float = 0.0,
     rtc_processor: "RTCProcessor | None" = None,
     rtc_enabled: bool = False,
     inference_delay: int | None = None,
@@ -302,6 +303,8 @@ def euler_integrate(
             ``time_grid[k + 1] - time_grid[k]``, so non-uniform schedules are supported.
         velocity_scale: Optional per-element weighting of the update, applied as
             ``x_t + (dt * v_t) * velocity_scale``. Used to freeze or ramp part of the chunk.
+        velocity_ema: Weight in ``[0, 1)`` of the previous smoothed field. The
+            first step uses its own field, and subsequent steps smooth after RTC guidance.
         rtc_processor: Optional RTC processor. Debug tracking fires whenever it is set and
             has debugging enabled, even if RTC guidance itself is disabled (this mirrors
             the historical per-policy loops).
@@ -320,6 +323,8 @@ def euler_integrate(
     device = noise.device
     if not isinstance(convention, FlowConvention):
         raise TypeError(f"convention must be a FlowConvention, got {convention!r}")
+    if not 0.0 <= velocity_ema < 1.0:
+        raise ValueError("velocity_ema must be in [0, 1)")
     noise_at_one = convention is FlowConvention.NOISE_AT_ONE
 
     if time_grid is not None:
@@ -353,6 +358,7 @@ def euler_integrate(
         else None
     )
     x_t = noise
+    smoothed_velocity: Tensor | None = None
     for step in range(num_steps):
         if time_grid is None:
             dt = uniform_dt
@@ -407,6 +413,10 @@ def euler_integrate(
         else:
             v_t = denoise_step_partial_call(x_t)
 
+        if velocity_ema:
+            if smoothed_velocity is not None:
+                v_t = v_t.lerp(smoothed_velocity, velocity_ema)
+            smoothed_velocity = v_t
         update = dt * v_t
         if velocity_scale is not None:
             update = update * velocity_scale

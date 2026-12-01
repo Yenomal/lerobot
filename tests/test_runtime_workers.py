@@ -25,7 +25,9 @@ def test_dynamic_cache_codec_round_trips_cpu_tensor_layers():
 
 
 @pytest.mark.parametrize("unit", ["tokens", "chunks"])
-@pytest.mark.parametrize("mode", ["stream-head", "stream-head-mean-tactile-cfg"])
+@pytest.mark.parametrize(
+    "mode", ["stream-head", "stream-head-cache", "stream-head-mean-ht", "stream-head-mean-tactile-cfg"]
+)
 @pytest.mark.parametrize("random_tactile", [False, True])
 def test_process_proxy_and_fm_worker_forward_tactile_guidance_and_delay(
     monkeypatch, unit, mode, random_tactile
@@ -39,6 +41,8 @@ def test_process_proxy_and_fm_worker_forward_tactile_guidance_and_delay(
     proxy._fm_prefix_id = None
     proxy._fm_parent = SimpleNamespace(send=sent.append, recv=lambda: {"actions": actions})
     observation = ObservationSnapshot({}, 0.0, "task", observation_id="1")
+    ema = 0.6 if mode == "stream-head-mean-ht" else 0.0
+    window_size = 3 if ema else None
     proxy.predict_from_prefix(
         {},
         {},
@@ -46,6 +50,9 @@ def test_process_proxy_and_fm_worker_forward_tactile_guidance_and_delay(
         inference_mode=mode,
         context_cfg_lambda=0.1,
         tactile_cfg_lambda=2.25,
+        cache_delay=2,
+        ema=ema,
+        streaming_window_size=window_size,
         **{f"observation_delay_{unit}": 3},
     )
     seen = {}
@@ -70,6 +77,9 @@ def test_process_proxy_and_fm_worker_forward_tactile_guidance_and_delay(
     assert seen["inference_mode"] == mode
     assert seen["tactile_cfg_lambda"] == 2.25
     assert seen[f"observation_delay_{unit}"] == 3
+    assert seen.get("cache_delay") == (2 if mode == "stream-head-cache" else None)
+    assert seen.get("ema", 0.0) == ema
+    assert seen.get("streaming_window_size") == window_size
     np.testing.assert_array_equal(replies[1]["actions"], actions)
 
 

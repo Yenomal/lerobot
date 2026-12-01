@@ -251,8 +251,13 @@ def test_runtime_collects_history_for_independent_fm_tactile_kv(fm_stride):
 
 
 @pytest.mark.parametrize("unit", ["tokens", "chunks"])
-def test_stream_head_passes_current_prefix_age_to_policy_batch(unit):
+@pytest.mark.parametrize("mode", ["stream-head", "stream-head-cache", "stream-head-mean-ht"])
+def test_stream_head_passes_current_prefix_age_to_policy_batch(unit, mode, monkeypatch):
     policy = ConformingPolicy(tiny_config())
+    ema = 0.6 if mode == "stream-head-mean-ht" else 0.0
+    window_size = 2 if ema else None
+    if window_size is not None:
+        monkeypatch.setattr(type(policy.config), "type", "smolvla")
     policy.config.streaming = True
     policy.config.streaming_chunk_size = 2
     setattr(policy.config, f"observation_delay_max_{unit}", 3)
@@ -261,7 +266,10 @@ def test_stream_head_passes_current_prefix_age_to_policy_batch(unit):
     policy.encode_prefix = lambda batch: {}
 
     def predict_from_prefix(batch, cache, **kwargs):
-        assert kwargs["inference_mode"] == "stream-head"
+        assert kwargs["inference_mode"] == mode
+        assert kwargs.get("cache_delay") == (2 if mode == "stream-head-cache" else None)
+        assert kwargs.get("ema", 0.0) == ema
+        assert kwargs.get("streaming_window_size") == window_size
         seen.append(batch[key].item())
         return policy.predict_action_chunk(batch)
 
@@ -269,9 +277,12 @@ def test_stream_head_passes_current_prefix_age_to_policy_batch(unit):
     runtime = RuntimeSession(
         runner_for(policy),
         queue_size=8,
-        inference_mode="stream-head",
+        inference_mode=mode,
+        cache_delay=2,
+        ema=ema,
         streaming_horizon=100,
         streaming_watermark=0,
+        streaming_window_size=window_size,
     )
     features = {
         "observation.state": np.zeros(3, dtype=np.float32),
@@ -280,10 +291,11 @@ def test_stream_head_passes_current_prefix_age_to_policy_batch(unit):
     try:
         for step in range(9):
             action = runtime.infer(features, "task", step)
+            assert action["streaming"]["refresh_after"] == 100
             runtime.infer(features, "task", step)  # Replays must not advance age or run FM.
             runtime.acknowledge(action["action_id"])
         runtime.infer(features, "new task", 9)  # A fresh prefix resets its age.
     finally:
         runtime.close()
     divisor = 2 if unit == "chunks" else 1
-    assert seen == [min(step // divisor, 3) for step in range(9)] + [0]
+    assert seen == [min(step // divisor, 3) for step in range(0, 9, window_size or 1)] + [0]

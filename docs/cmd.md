@@ -43,6 +43,10 @@ prefix 时，process 模式通过进程间管道向 FM worker 提交一次 KV ca
 VLM 的旧 prepared batch 不再发送给 FM，FM 始终对当前 observation 做预处理。
 刷新会替换 FM 中的旧 cache；reset 或任务切换会清除缓存及标识，下次调用重新提交。
 
+触觉类别、注入方式和接收范围由训练时的 `policy` 配置决定，Runtime 从 checkpoint 加载。
+`--inference-mode` 决定动作如何从 FM 输出中取出，例如在位置 0 使用 `CA0` 或用 `CA0` 做 CFG。
+训练字段见 [SmolVLA 触觉注入](#smolvla-触觉注入)。
+
 触觉 history 由外部 RuntimeSession 统一采集：每个接受的新控制观测都追加一帧，
 包括当前只消费已缓存动作、没有执行 VLM/FM 的步骤；未确认动作的重放不重复追加。
 池容量覆盖已启用分支所需的历史跨度，启动时用首帧补齐。VLM 编码和 FM 推理分别
@@ -54,9 +58,15 @@ VLM 的旧 prepared batch 不再发送给 FM，FM 始终对当前 observation �
 快照记录 Runtime 收帧的单调时间；这不替代传感器时间戳，也不自动重采样。
 客户端上报观测的频率仍应与训练数据的采样频率对齐，Runtime 无法补回没有上报的传感器帧。
 
-`--streaming-horizon` 默认取 `policy.chunk_size`，`--streaming-watermark` 默认在
-`policy.streaming_chunk_size` 个 action 后刷新 prefix。没有启用 `policy.streaming` 时，Runtime
-保持普通的单阶段 chunk 推理路径。
+`--streaming-window-size` 指定各 `stream-head` 模式每轮一起积分和执行的动作数，同时也是下一次 FM
+前向前窗口左移的步数。默认 `1`，取值为 `1` 到 `policy.streaming_chunk_size`，支持 `local` 和 `process`。
+FM 每轮接收 `policy.chunk_size` 个动作 token。例如 `streaming_chunk_size=5`、`--streaming-window-size=3`
+时，一次 FM 前向为每个 chunk 的前三个位置提供向量场，Runtime 依次返回窗口开头的三个动作，随后左移三位
+并补三个噪声 token。普通 `stream-head` 显式设为 `5` 时，与 `stream` 使用同一条推理路径，包括启动采样。
+
+VLM prefix 每隔 `--streaming-horizon` 减 `--streaming-watermark` 个已执行的动作刷新。
+调度用的 horizon 默认取 checkpoint 的 `policy.chunk_size`，默认刷新间隔为 `policy.streaming_chunk_size`。
+没有启用 `policy.streaming` 时，Runtime 保持普通的单阶段 chunk 推理路径。
 
 `--inference-mode` 支持：
 
@@ -66,11 +76,16 @@ VLM 的旧 prepared batch 不再发送给 FM，FM 始终对当前 observation �
   各位置自己的 timestep 更新未来窗口。内部窗口保留一个待执行 chunk，但 FM 前向只接收
   移除该 chunk 后的完整未来 horizon；Runtime 每次返回一个执行 chunk。
 - `stream-head`：只对每个 streaming chunk 的 head（位置 `0, C, 2C, ...`）执行向量场积分，
-  其中 `C=streaming_chunk_size`；
+  其中 `C=streaming_chunk_size`。设置 `--streaming-window-size=W` 后积分每个 chunk 的前 `W` 个位置；
+- `stream-head-cache`：每个 chunk head 使用同一个动作 token 在 `--cache-delay` 个控制步前的
+  原始向量场，并按当前的 timestep 积分；
 - `stream-head-context-cfg`：对每个 chunk head 使用该 chunk 内后续 token 的向量场做 CFG 引导，
   再只更新各个 chunk head；
-- `stream-head-mean`：沿 chunk 维度对相同相对 token 位置做均值。对于 head 位置，均值是
-  `v_0, v_C, v_2C, ...`，不是单个 chunk 内 `v_0, v_1, ...` 的均值。
+- `stream-head-mean` 使用同一个动作 token 在当前 chunk 内各位置已记录的场，以及当前 head 的场做均值。
+- `stream-head-mean-ht` 对每个 chunk head 等权平均同一个动作 token 在 head 和 tail 的场。
+  设置 `--inference-mode=stream-head-mean-ht` 即可。`C=5` 时，位置 `h` 使用
+  `(v_t[h] + v_{t-4}[h+4]) / 2`，并按当前 timestep 积分。tail 历史尚未就绪时使用当前场。
+  延迟由 `C-1` 决定。`C=1` 时直接使用当前场。
 - `stream-head-tactile`：只在当前位置 `0` 使用 `CA0`
   的向量场替代 `A0`；其它 chunk head 仍使用对应的 `A` token。
 - `stream-head-tactile-cfg`：当前位置 `0` 使用
@@ -78,6 +93,21 @@ VLM 的旧 prepared batch 不再发送给 FM，FM 始终对当前 observation �
 - `stream-head-mean-tactile-cfg`：当前位置 `0` 使用
   `v_mean(A0) + tactile_cfg_lambda * (v(CA0) - v(A0))`，其中 `v_mean(A0)` 包含当前
   `v(A0)`；其它 chunk head 保持 `stream-head-mean` 逻辑。
+
+启动 `stream-head-cache` 时，在 Runtime 命令中设置 `--inference-mode=stream-head-cache --cache-delay=2`。
+`--cache-delay` 默认为 `1`，取值为 `0` 到 `policy.chunk_size - 1` 的整数。`0` 使用当前场。
+延迟按控制步计数。延迟为 `2` 时，位置 `h` 使用两步前在位置 `h+2` 为同一个动作 token 预测的场。
+每轮执行多个动作时，历史只记录实际做过 FM 前向的时刻。cache 或 head-tail 需要的历史缺失时使用当前场，
+mean 和 context CFG 使用同一 chunk 内已有的记录。会话重置或切换任务会清空历史。
+
+SmolVLA 的 `--ema` 可以叠加到现有推理模式，在积分前平滑向量场。例如设置
+`--inference-mode=stream-head-mean-ht --ema=0.6`。系数取 `[0, 1)`，默认 `0`，即关闭。
+`0.6` 表示保留上一轮 EMA 的 60%，加上本轮所用向量场的 40%。
+`local` 和 `process` 都支持这个参数。
+
+在 `stream` 和各 `stream-head` 模式中，EMA 随同一个动作 token 左移。head 使用所选模式计算出的场
+更新 EMA，其余位置使用本轮 FM 的原始场。新 token 以首次得到的场初始化，会话重置或切换任务时清空。
+`diffusion` 和 streaming 的启动采样在单次 Euler 去噪的各步之间做 EMA，每次启动采样独立初始化。
 
 三个 tactile 模式要求每次 FM 推理提供触觉观测并创建 `CA0`。Runtime 直接读取 checkpoint 中的配置。
 独立 FM 触觉 K/V 使用 `use_fm_tactile_kv_cache=true` 和 `fm_tactile_kv_scope=ca0`。
@@ -130,14 +160,11 @@ head streaming 会把 action token 身份和窗口位置分开维护。窗口每
 和当前字段做均值或 CFG。比如 `A0` 从 `v4` 滑到 `v0` 时，使用
 `v4(A0), v3(A0), v2(A0), v1(A0), v0(A0)`。
 
-对于 `streaming_chunk_size=C`，当前 head 的 `stream-head-mean` 向量场为：
+对于 `streaming_chunk_size=C`，历史齐全时，位置 `h` 的 `stream-head-mean` 向量场为
 
 ```text
-v_mean = (v0 + vC + v(2C) + ... + v((N-1)C)) / N
+v_mean = (v_t[h] + v_{t-1}[h+1] + ... + v_{t-(C-1)}[h+C-1]) / C
 ```
-
-Runtime streaming 只通过 `streaming-horizon` 和 `streaming-watermark` 控制滑动窗口，避免
-额外的 action 执行步数参数与 watermark 产生两套相互竞争的窗口语义。
 
 ### 通讯协议
 
@@ -245,7 +272,7 @@ EMA 只平均可训练参数，使用 float32 保存平均值；训练过程中�
 ema: null
 ```
 
-### SmolVLA streaming、observation delay 和 tactile 实验
+### SmolVLA streaming、时间与观测延迟
 
 SmolVLA 的 policy 配置现在包含与 Pi05 实验对应的研究参数：
 
@@ -267,45 +294,6 @@ policy:
   use_observation_delay_adaln_zero: false
   observation_delay_zero_bypass: false
   use_observation_delay_token: false
-  use_tactile: false
-  tactile_normalization: legacy  # image_size scales marker x/y by 320/240 before encoding.
-  use_tactile_delta: false  # Subtract baseline after tactile preprocessing.
-  use_tactile_current_only: false  # Encode only current marker coordinates after preprocessing.
-  use_tactile_finger_tokens: false  # Separate finger tokens, learned left=0/right=1 embeddings.
-  use_tactile_adarms: false  # AdaLN-Zero: per-layer RMSNorm scale/shift + zero residual gates.
-  tactile_adarms_target: all_tokens
-  tactile_adarms_per_token: false
-  use_fm_tactile_token: false
-  fm_tactile_all_actions: false
-  use_fm_tactile_summary_token: false
-  fm_tactile_summary_only: true
-  use_fm_tactile_summary_aux_loss: false
-  fm_tactile_summary_aux_weight: 0.0
-  fm_tactile_stop_gradient_to_vlm: false
-  use_tactile_ca0: true  # Legacy CA0 isolation by default; false uses direct first-chunk tactile.
-  use_vlm_tactile_token: false  # Independent tactile MLP/TCN and projector in the VLM prefix.
-  vlm_tactile_reads_state: false  # True allows VLM tactile queries to read state tokens.
-  vlm_state_reads_tactile: false  # Also requires vlm_context_reads_tactile=true.
-  vlm_context_reads_tactile: true  # Master permission for other VLM queries to read tactile.
-  fm_tactile_reads_vlm_tactile: true  # True allows FM tactile to read VLM tactile K/V.
-  use_tactile_cross_attention: false  # CA0 and the tactile block read live FM tactile K/V.
-  use_fm_tactile_kv_cache: false  # Independent tactile K/V in FM cross-attention.
-  use_fm_tactile_kv_self_attention: false  # Also enable independent tactile K/V in FM self-attention.
-  fm_tactile_kv_scope: ca0  # ca0, first_chunk, or all_actions.
-  use_tactile_self_attention: true  # Action receiver reads FM tactile in self-attention layers.
-  use_tactile_cfg_gate: false
-  use_tactile_reconstruction: false
-  tactile_reconstruction_hidden_dim: 256
-  tactile_cfg_gate_hidden_dim: 256
-  tactile_cfg_lambda_init: 0.5
-  tactile_cfg_lambda_max: 2.0
-  use_tactile_tcn: false  # True: TCN summaries every 5 frames. False: direct history block.
-  use_tactile_causal_attention: false  # Causal history attention requires TCN disabled.
-  tactile_no_vlm_attention: false  # Tactile queries do not read VLM prefix K/V when true.
-  tactile_token_history_length: 1  # Legacy fallback when a branch length is null.
-  fm_tactile_token_history_length: null  # FM history length, including the current frame.
-  fm_tactile_token_history_stride: 1  # Frame interval between successive FM tactile samples.
-  vlm_tactile_token_history_length: null  # VLM history length at prefix refreshes.
 ```
 
 数量偏置实验：设置 `policy.use_modality_count_bias: true`（默认 `false`）。仅对 FM query，
@@ -317,6 +305,163 @@ padding 和不可见 key 不计数，空模态不参与注意力。各 head 共�
 VLM query 的 softmax 保持原样。self/cross 层均生效，但 cross 层只对实际提供的 K/V 分组：
 当前 delay token 没有加入 cross K/V；开启触觉 cross 路径后，CA0 的 cross 归一化包含 prefix 和 tactile。
 只有一个可见模态时，修正是 softmax 的常数平移，数学结果不变。
+
+#### SmolVLA 时间与观测延迟条件
+
+`use_noise_embedding` 控制 FM 输入端的 timestep 注入，默认 `true`：sin/cos 时间编码与
+action embedding 拼接后经过 MLP。设为 `false`（训练 CLI：`--policy.use_noise_embedding=false`）时，
+时间编码分支置零，保留 MLP 和 checkpoint 参数形状；动作加噪、timestep 采样与去噪积分照常执行。
+该开关独立于 observation delay 条件，保存到 checkpoint 后也用于推理。
+
+要使用 Master_Research / Pi0.5 的噪声等级注入路径，设置：
+
+```yaml
+policy:
+  use_noise_embedding: false
+  use_noise_adarms: true
+```
+
+该组合用 `Linear(x_t)` 作为 action token；时间条件为
+`SiLU(Linear(SiLU(Linear(sin/cos(t)))))`。FM 每层 attention 和 MLP 前使用不带静态权重的
+RMSNorm（epsilon 为 `1e-6`），由条件直接线性生成 scale、shift、gate，计算
+`RMS(h) * (1 + scale) + shift`，残差为 `h + gate * branch`。最终输出 norm 也由时间条件调制。
+调制投影和 gate 零初始化，与参考实现一致；新参数需要训练。
+
+stream 的 `[B, L]` timestep 逐 token 编码，保留 chunk-wise 的时间差异，不会压成 batch 级条件；
+`CA0` 复制 `A0` 的时间条件，tactile/delay 条件 token 使用 clean time `t=0`。
+如同时开启 delay 的 AdaRMS 或 AdaLN-Zero，delay 编码与时间条件相加后共用这组 scale/shift/gate，
+沿用已有 delay 编码方式，不再叠加另一组残差 gate。触觉的输入 embedding 和 token 路径仍由原开关控制。
+两个 noise 开关都为 `true` 时，会同时启用输入端拼接与逐层调制；两个都为 `false` 时，关闭显式时间条件。
+旧 checkpoint 缺少 `use_noise_adarms` 时默认 `false`，保留原有结构。
+
+`bidirectional` 和 `mask` 使用同一组 action chunk 双向可见规则；`causal` 在
+`streaming_chunk_size` 边界建立新的 attention block；`random_gate` 训练时为每个样本和
+chunk 采样 `[epsilon, e]` 的连续 gate，并把 `ln(gate)` 作为跨 chunk 的 additive attention
+bias。`random_gate` 推理时使用 bidirectional attention。Pi05 的 `attention_gate` 和
+`learnable_gate` 不在 SmolVLA baseline 中实现。
+
+`streaming_attention_mode` 控制 action chunk 之间的关系，与触觉 block 内部的双向/因果
+attention 独立。开启 FM/VLM 触觉不会禁用 `random_gate`：随机 bias 只施加在 action→action
+的跨 chunk 边，同一 chunk 的 bias 为零；prefix、触觉、delay 的边不施加该 gate。
+开启 CA0 时，它继承 A0 对其他 action chunk 的 bias，并将 self key 换成 CA0，保持配套 mask 一致。
+在只有 prefix/live tactile K/V 的 cross-attention 层中，没有 action K/V，因此没有 action 跨 chunk
+gate 作用的边。原有触觉路由和隔离开关均保留。推理不采样随机 gate。
+
+旧编码下（`use_observation_delay_sincos=false`），开启 `use_observation_delay_adarms` 后，
+delay 经归一化和 MLP 编码，在 FM 每个 expert 层的
+attention 和 MLP 前分别生成 scale/shift，执行 `RMSNorm(h) * (1 + scale) + shift`。
+这是保留 RMSNorm 的 AdaLN 式调制，不再把该分支加到输入 action embedding 上。
+调制投影零初始化；训练和 runtime 使用同一路径，runtime 每次根据当前 delay 调制，VLM prefix
+cache 不包含 delay 条件。旧版 checkpoint 的 delay MLP 可加载，但新增的逐层调制参数需要训练，
+无法等价复现旧版输入相加的行为。`use_observation_delay_embedding` 仍单独控制输入 embedding 相加。
+
+`use_observation_delay_sincos=true` 将上述 delay 条件改为逐 action token 的相对观测时间：
+采样的 `d` 是首个动作距观测的年龄，后续动作用 `d, d+1, ..., d+L-1`。
+chunks 模式先用 `d * streaming_chunk_size` 换算成动作步；仅首个 delay 按配置上限截断，
+后续 `d+i` 不归一化、不截断，采用标准 Transformer 频率 `10000^(-2k/H)` 的 sin/cos
+编码，再经 `Linear(H,H) -> SiLU -> Linear(H,H)`。
+embedding 路径将各自向量加到动作输入；AdaRMS/Zero 路径逐位置生成 scale/shift（及 gate），
+保留原 RMSNorm；token 路径使用 `D0,...,D(L-1),[T,CA0],A0,...,A(L-1)`。
+每个 `Di` 只能读取有效 prefix 和自身，`Ai` 读取自己的 `Di`，`CA0` 读取 `D0`。
+触觉特殊 token 的隔离规则保留，`CA0` 与 `A0` 使用相同的 `d` 条件；同时开启多条 delay
+注入路径时，各路径使用独立 MLP。输入 noise timestep 和 RoPE 保持原有机制。
+该开关保存到 checkpoint，diffusion/stream/stream-head 都使用同一编码；即使 `d=0`，
+各动作的位置条件仍是 `0,1,...,L-1`。默认 `false` 保留旧实验和 checkpoint；新路径须重新训练，
+不能对旧 delay checkpoint 直接切换编码。delay 采样和历史帧选择规则保持原有实现。
+
+`use_observation_delay_adaln_zero=true` 启用保留 RMSNorm 的 AdaRMSNorm-Zero 对照，与
+`use_observation_delay_adarms` 互斥。沿用已有配置名；每个 expert 层的 attention/MLP 保留原有
+RMSNorm（包括预训练权重、epsilon 和可训练状态），再由 `Linear(SiLU(delay_condition))`
+生成 scale、shift、gate：`h = h + gate * Branch(RMSNorm(h) * (1 + scale) + shift)`。
+投影全部零初始化，因此初始 expert block 为恒等映射，会关闭原预训练残差分支；这不是
+保留预训练输出的 adapter，需要重新训练，不能直接复用 003 的逐层调制权重。
+输入端 noise timestep、末尾 RMSNorm 和 delay 采样规则保持原有实现。配置保存进 checkpoint，
+diffusion/stream/stream-head 推理自动使用相同结构，无需新增 runtime 参数。
+
+`observation_delay_zero_bypass=true` 在独立的 delay Zero 路径上按每个样本首动作的 `d`
+旁路调制（要求 `use_observation_delay_adaln_zero=true`、`use_noise_adarms=false`）：
+`g=(d>0)`，`scale=g*scale_pred`、`shift=g*shift_pred`，残差 gate 为
+`where(g, gate_pred, 1)`。因此 `d=0` 时整段 action 使用原有 RMSNorm 和普通残差相加，
+而不是关闭 attention/MLP；`d>0` 保留原 Zero 行为。判定不使用 `d+i`，开启 sin/cos 时
+也能旁路整个零延迟样本。此开关仅控制 Zero 层内调制，不屏蔽另行开启的 embedding/token
+注入。训练和推理使用相同规则，配置随 checkpoint 保存；默认关闭以复现旧权重。
+007 配置启用此开关，需要重新训练以比较效果；主干权重仍会更新，不保证输出等同于 001。
+关闭 `use_observation_delay_sincos` 时，AdaRMS/Zero 恢复 `d/max_delay -> MLP`；只有
+embedding/token 路径恢复可学习的 embedding table。
+
+旧编码下开启 `use_observation_delay_token` 后，FM suffix 会加入一个 delay token。该 token 只能读取
+VLM prefix KV cache 和自身，所有 action token 都可以读取它；delay token 不读取 action token，
+因此不会改写 action 的噪声输入和 timestep 条件。它与 tactile token 使用独立的 attention mask。
+
+当训练 batch 没有显式的 delay 字段时，policy 会按照配置的最大范围采样 delay；如果
+batch 含有 observation history，policy 会选择对应的历史帧。tactile token history 在
+训练时读取数据集历史，Runtime 推理时读取外部统一 history 的快照；直接 policy API 保留内部队列回退。
+
+### SmolVLA 触觉注入
+
+触觉实验先设 `policy.use_tactile: true`，再选择输入表示、注入方式和接收范围。
+以下字段均位于 `policy` 下，默认值见 [configs/default.yaml](../configs/default.yaml)。
+
+#### 1. 触觉类别
+
+| 输入表示 | 配置 | 编码器接收的数据 |
+|---|---|---|
+| 参考和当前 marker 坐标 | `use_tactile_current_only: false`、`use_tactile_delta: false`（默认） | 每指的参考和当前两组 XY 坐标 |
+| 当前 marker 坐标 | `use_tactile_current_only: true` | 每指当前帧的 XY 坐标 |
+| marker 位移 | `use_tactile_delta: true` | 每个 marker 的 `current - baseline` |
+| 离散触觉状态 | `use_tactile_hmm: true` | PCA 降维后由 HMM 因果推断的状态 ID，供 FM AdaLN-Zero 查表。并行开启的 token 或 K/V 路径仍编码 marker。 |
+
+marker 路径还可选择归一化和右指镜像对齐、双指拼接或拆指、FM patch 及其整帧 MLP token 或 Transformer CLS。
+历史长度和 stride 选择输入帧，TCN 每五个采样帧输出一个摘要。FM 和 VLM 各自从观测历史中取帧。
+
+#### 2. 注入方式
+
+| 路径 | 主要字段 | 触觉如何进入模型 |
+|---|---|---|
+| VLM prefix token | `use_vlm_tactile_token` | 触觉 token 追加到 VLM prefix，随 prefix 刷新写入缓存。 |
+| FM suffix token | `use_fm_tactile_token` | 触觉 token 与动作一起进入 FM suffix。动作在 self-attention 和 cross-attention 层分别由 `use_tactile_self_attention` 和 `use_tactile_cross_attention` 控制读取。 |
+| FM 独立 K/V | `use_fm_tactile_kv_cache` | 编码结果投影为各层的触觉 K/V。默认供 cross-attention 读取，`use_fm_tactile_kv_self_attention` 扩展到 self-attention 层。开启 `use_fm_tactile_serial_attention` 时，每层用独立的残差 attention 读取。 |
+| FM AdaLN-Zero | `use_tactile_adarms` | 触觉条件生成每层归一化的 scale、shift 和残差 gate。条件来源可以是当前帧 marker 编码、HMM 状态或跨帧 CLS。 |
+
+FM 分支使用当前 FM 请求对应的观测。可以同时启用多条路径，各路径应用自己的接收范围。
+`fm_tactile_cls_injection` 进一步选择 CLS 的注入方式。CLS 可以和 patch 一起投影为 K/V，
+作为 suffix token 单独更新，单独控制缓存 K/V 的层可见性，或交给 AdaLN-Zero。
+使用独立 CLS 路由时，patch 仍走独立 K/V。FM suffix 中可选的 `S` 则在 FM 层内汇总触觉历史，
+由 `use_fm_tactile_summary_token` 和 `fm_tactile_summary_only` 决定动作读取哪些触觉 token。
+
+#### 3. 注入范围
+
+`CA0` 是 `A0` 的单独副本，两者复用带噪动作输入和位置条件。
+`first_chunk` 覆盖从 `A0` 起最多 `streaming_chunk_size` 个真实动作。
+`all_actions` 覆盖整个真实动作窗口。
+
+| FM 直接接收范围 | FM suffix token | FM 独立 K/V | FM AdaLN-Zero |
+|---|---|---|---|
+| 仅 `CA0` | `use_tactile_ca0: true`，`fm_tactile_all_actions: false` | `fm_tactile_kv_scope: ca0` | `tactile_adarms_target: ca0` |
+| 首个 chunk | `use_tactile_ca0: false`，`fm_tactile_all_actions: false` | `fm_tactile_kv_scope: first_chunk` | `tactile_adarms_target: first_chunk` |
+| 整个动作窗口 | `fm_tactile_all_actions: true`。若同时启用 `use_tactile_ca0`，`CA0` 也可读触觉。 | `fm_tactile_kv_scope: all_actions` | `tactile_adarms_target: all_actions` |
+| 整个 FM suffix（含辅助 token） | — | — | `tactile_adarms_target: all_tokens` |
+
+表中的 suffix token 列适用于 `use_fm_tactile_token`。以 `fm_tactile_cls_injection: token` 注入的 CLS
+改用 `fm_tactile_kv_scope`，与同一配置中的 patch K/V 共用接收范围。
+VLM 分支的图像、语言和 state 是否直接读取触觉由 `vlm_context_reads_tactile` 和
+`vlm_state_reads_tactile` 控制。比较 `A0` 和 `CA0` 时，两者还可能通过其他路径获得触觉，
+例如已融合触觉的 VLM prefix，或配置为全动作可读的 FM 分支。
+
+以下配置在 UniVTAC 训练中使用两帧当前 marker 坐标，在 FM 的 self-attention 和 cross-attention 层
+注入独立 K/V，直接提供给整个动作窗口。
+
+```yaml
+policy:
+  use_tactile: true
+  tactile_normalization: image_size
+  use_tactile_current_only: true
+  fm_tactile_token_history_length: 2
+  fm_tactile_token_history_stride: 1
+  use_fm_tactile_kv_cache: true
+  use_fm_tactile_kv_self_attention: true
+  fm_tactile_kv_scope: all_actions
+```
 
 #### FM 独立触觉 K/V
 
@@ -413,27 +558,7 @@ action–action attention 或 VLM 侧触觉规则；cross-attention 使用自己
 这条路径需要训练新增 K/V 投影（PEFT 下也会完整保存、训练），不增加 FM 前向次数。
 要让普通动作跳过独立触觉调制，可关闭 `use_tactile_adarms`，或将 `tactile_adarms_target` 设为 `ca0`。
 
-触觉重建探针训练可设置：
-
-```yaml
-policy:
-  use_tactile: true
-  use_fm_tactile_token: true
-  use_tactile_cfg_gate: false
-  use_tactile_reconstruction: true
-  tactile_reconstruction_hidden_dim: 256
-```
-
-从完整的 tactile-token checkpoint 初始化，冻结整个原模型（包括触觉编码器），
-只训练新增的 `Linear → SiLU → Linear` 重建 MLP。输入为 `_encode_tactile()` 输出：
-开启 TCN 时取历史 TCN 和 `tactile_token_out` 之后的融合特征；关闭 TCN 时取历史 block
-中最新一帧的触觉 MLP 输出。目标为进入触觉编码器之前、已经归一化的当前帧
-左右手 marker，按左手、右手顺序展平拼接。输出维度从两手输入特征形状推导，
-UniVTAC 为 504 维，隐藏层宽度沿用 `tactile_reconstruction_hidden_dim`。
-使用全部触觉维度上的 MSE，替代动作/CFG loss；编码器和目标均停止梯度。
-该训练分支跳过 VLM/FM forward，直接检验触觉编码器及 TCN 的信息保留。
-当前逻辑替换了此前的 `最终 h_T → TCN embedding` 重建，其 loss 数值不可直接比较。
-该模式与 lambda gate、PEFT 互斥；重建头用于训练和离线评估，推理动作路径不使用它。
+#### FM AdaLN-Zero
 
 触觉逐层调制沿用配置名 `use_tactile_adarms`：同时设置 `use_tactile: true` 和
 `use_tactile_adarms: true` 后，当前帧左右手 marker 经编码器和条件 MLP，传入 FM 每层
@@ -478,94 +603,7 @@ policy:
 Runtime 从 checkpoint 读取同一套 PCA 和 HMM 参数，每收一帧就更新状态概率，reset 或任务切换时重置。
 状态 ID 从 0 到 7，查表得到与 delay 条件同宽的 embedding。触觉残差 gate 从零增量开始。
 
-`use_noise_embedding` 控制 FM 输入端的 timestep 注入，默认 `true`：sin/cos 时间编码与
-action embedding 拼接后经过 MLP。设为 `false`（训练 CLI：`--policy.use_noise_embedding=false`）时，
-时间编码分支置零，保留 MLP 和 checkpoint 参数形状；动作加噪、timestep 采样与去噪积分照常执行。
-该开关独立于 observation delay 条件，保存到 checkpoint 后也用于推理。
-
-要使用 Master_Research / Pi0.5 的噪声等级注入路径，设置：
-
-```yaml
-policy:
-  use_noise_embedding: false
-  use_noise_adarms: true
-```
-
-该组合用 `Linear(x_t)` 作为 action token；时间条件为
-`SiLU(Linear(SiLU(Linear(sin/cos(t)))))`。FM 每层 attention 和 MLP 前使用不带静态权重的
-RMSNorm（epsilon 为 `1e-6`），由条件直接线性生成 scale、shift、gate，计算
-`RMS(h) * (1 + scale) + shift`，残差为 `h + gate * branch`。最终输出 norm 也由时间条件调制。
-调制投影和 gate 零初始化，与参考实现一致；新参数需要训练。
-
-stream 的 `[B, L]` timestep 逐 token 编码，保留 chunk-wise 的时间差异，不会压成 batch 级条件；
-`CA0` 复制 `A0` 的时间条件，tactile/delay 条件 token 使用 clean time `t=0`。
-如同时开启 delay 的 AdaRMS 或 AdaLN-Zero，delay 编码与时间条件相加后共用这组 scale/shift/gate，
-沿用已有 delay 编码方式，不再叠加另一组残差 gate。触觉的输入 embedding 和 token 路径仍由原开关控制。
-两个 noise 开关都为 `true` 时，会同时启用输入端拼接与逐层调制；两个都为 `false` 时，关闭显式时间条件。
-旧 checkpoint 缺少 `use_noise_adarms` 时默认 `false`，保留原有结构。
-
-`bidirectional` 和 `mask` 使用同一组 action chunk 双向可见规则；`causal` 在
-`streaming_chunk_size` 边界建立新的 attention block；`random_gate` 训练时为每个样本和
-chunk 采样 `[epsilon, e]` 的连续 gate，并把 `ln(gate)` 作为跨 chunk 的 additive attention
-bias。`random_gate` 推理时使用 bidirectional attention。Pi05 的 `attention_gate` 和
-`learnable_gate` 不在 SmolVLA baseline 中实现。
-
-`streaming_attention_mode` 控制 action chunk 之间的关系，与触觉 block 内部的双向/因果
-attention 独立。开启 FM/VLM 触觉不会禁用 `random_gate`：随机 bias 只施加在 action→action
-的跨 chunk 边，同一 chunk 的 bias 为零；prefix、触觉、delay 的边不施加该 gate。
-开启 CA0 时，它继承 A0 对其他 action chunk 的 bias，并将 self key 换成 CA0，保持配套 mask 一致。
-在只有 prefix/live tactile K/V 的 cross-attention 层中，没有 action K/V，因此没有 action 跨 chunk
-gate 作用的边。原有触觉路由和隔离开关均保留。推理不采样随机 gate。
-
-旧编码下（`use_observation_delay_sincos=false`），开启 `use_observation_delay_adarms` 后，
-delay 经归一化和 MLP 编码，在 FM 每个 expert 层的
-attention 和 MLP 前分别生成 scale/shift，执行 `RMSNorm(h) * (1 + scale) + shift`。
-这是保留 RMSNorm 的 AdaLN 式调制，不再把该分支加到输入 action embedding 上。
-调制投影零初始化；训练和 runtime 使用同一路径，runtime 每次根据当前 delay 调制，VLM prefix
-cache 不包含 delay 条件。旧版 checkpoint 的 delay MLP 可加载，但新增的逐层调制参数需要训练，
-无法等价复现旧版输入相加的行为。`use_observation_delay_embedding` 仍单独控制输入 embedding 相加。
-
-`use_observation_delay_sincos=true` 将上述 delay 条件改为逐 action token 的相对观测时间：
-采样的 `d` 是首个动作距观测的年龄，后续动作用 `d, d+1, ..., d+L-1`。
-chunks 模式先用 `d * streaming_chunk_size` 换算成动作步；仅首个 delay 按配置上限截断，
-后续 `d+i` 不归一化、不截断，采用标准 Transformer 频率 `10000^(-2k/H)` 的 sin/cos
-编码，再经 `Linear(H,H) -> SiLU -> Linear(H,H)`。
-embedding 路径将各自向量加到动作输入；AdaRMS/Zero 路径逐位置生成 scale/shift（及 gate），
-保留原 RMSNorm；token 路径使用 `D0,...,D(L-1),[T,CA0],A0,...,A(L-1)`。
-每个 `Di` 只能读取有效 prefix 和自身，`Ai` 读取自己的 `Di`，`CA0` 读取 `D0`。
-触觉特殊 token 的隔离规则保留，`CA0` 与 `A0` 使用相同的 `d` 条件；同时开启多条 delay
-注入路径时，各路径使用独立 MLP。输入 noise timestep 和 RoPE 保持原有机制。
-该开关保存到 checkpoint，diffusion/stream/stream-head 都使用同一编码；即使 `d=0`，
-各动作的位置条件仍是 `0,1,...,L-1`。默认 `false` 保留旧实验和 checkpoint；新路径须重新训练，
-不能对旧 delay checkpoint 直接切换编码。delay 采样和历史帧选择规则保持原有实现。
-
-`use_observation_delay_adaln_zero=true` 启用保留 RMSNorm 的 AdaRMSNorm-Zero 对照，与
-`use_observation_delay_adarms` 互斥。沿用已有配置名；每个 expert 层的 attention/MLP 保留原有
-RMSNorm（包括预训练权重、epsilon 和可训练状态），再由 `Linear(SiLU(delay_condition))`
-生成 scale、shift、gate：`h = h + gate * Branch(RMSNorm(h) * (1 + scale) + shift)`。
-投影全部零初始化，因此初始 expert block 为恒等映射，会关闭原预训练残差分支；这不是
-保留预训练输出的 adapter，需要重新训练，不能直接复用 003 的逐层调制权重。
-输入端 noise timestep、末尾 RMSNorm 和 delay 采样规则保持原有实现。配置保存进 checkpoint，
-diffusion/stream/stream-head 推理自动使用相同结构，无需新增 runtime 参数。
-
-`observation_delay_zero_bypass=true` 在独立的 delay Zero 路径上按每个样本首动作的 `d`
-旁路调制（要求 `use_observation_delay_adaln_zero=true`、`use_noise_adarms=false`）：
-`g=(d>0)`，`scale=g*scale_pred`、`shift=g*shift_pred`，残差 gate 为
-`where(g, gate_pred, 1)`。因此 `d=0` 时整段 action 使用原有 RMSNorm 和普通残差相加，
-而不是关闭 attention/MLP；`d>0` 保留原 Zero 行为。判定不使用 `d+i`，开启 sin/cos 时
-也能旁路整个零延迟样本。此开关仅控制 Zero 层内调制，不屏蔽另行开启的 embedding/token
-注入。训练和推理使用相同规则，配置随 checkpoint 保存；默认关闭以复现旧权重。
-007 配置启用此开关，需要重新训练以比较效果；主干权重仍会更新，不保证输出等同于 001。
-关闭 `use_observation_delay_sincos` 时，AdaRMS/Zero 恢复 `d/max_delay -> MLP`；只有
-embedding/token 路径恢复可学习的 embedding table。
-
-旧编码下开启 `use_observation_delay_token` 后，FM suffix 会加入一个 delay token。该 token 只能读取
-VLM prefix KV cache 和自身，所有 action token 都可以读取它；delay token 不读取 action token，
-因此不会改写 action 的噪声输入和 timestep 条件。它与 tactile token 使用独立的 attention mask。
-
-当训练 batch 没有显式的 delay 字段时，policy 会按照配置的最大范围采样 delay；如果
-batch 含有 observation history，policy 会选择对应的历史帧。tactile token history 在
-训练时读取数据集历史，Runtime 推理时读取外部统一 history 的快照；直接 policy API 保留内部队列回退。
+#### FM suffix token
 
 开启 `use_fm_tactile_token` 后，触觉不会写入 VLM prefix cache，而是在每次新的 FM inference
 调用开始时重新编码，并贯穿该次 denoising。触觉 MLP 为 `504 → 720 → 720`（UniVTAC 默认配置），
@@ -663,6 +701,8 @@ CA0 仍读取整个触觉 block。noise time、delay 调制和 RoPE 不变。
 
 旧版 `960 → 960` 触觉编码器及额外投影与该结构不兼容，需要重新训练触觉参数。
 
+#### marker 预处理和拆指
+
 marker 位移输入实验使用 `policy.use_tactile_delta: true`（默认 `false`）。原始单指输入为
 `[baseline/current, 63 markers, x/y]`；在模型中逐 marker 计算 `current - baseline`，
 每指由 252 维降至 126 维，两指仍按左、右顺序拼接，MLP 输入从 504 维变为 252 维。
@@ -708,6 +748,8 @@ cross-attention、模态数量 bias、CA0/首 chunk 路由和 VLM 触觉隔离�
 CFG gate 读取最新左右两个 FM hidden 的均值；重建 probe 共用 decoder，分别重建当前左右指后合并 MSE；
 独立 tactile AdaLN 调制读取最新两指编码的均值。ID 表在 PEFT 下完整训练、保存。
 开启此模式改变 MLP 输入维度并增加 ID 参数，需训练对应参数，不能直接套用两指拼接模式的旧权重。
+
+#### VLM prefix token
 
 VLM 侧触觉模式可单独开启，也可与 FM 触觉同时开启：
 
@@ -804,3 +846,27 @@ delay 对应的图像/state 对齐，FM 保留最新历史。不经过 Runtime �
 历史队列作为兼容路径；Runtime 提供历史窗口时不再更新内部队列。
 开启 VLM 触觉后普通 A0 也可通过 prefix 获取触觉，因此 CA0/A0 对比仅隔离额外的 FM 触觉路径。
 该模式默认关闭，不新增 Runtime CLI；按 checkpoint 配置自动加载，新增 VLM 编码器须训练。
+
+#### 触觉重建探针
+
+触觉重建探针训练可设置：
+
+```yaml
+policy:
+  use_tactile: true
+  use_fm_tactile_token: true
+  use_tactile_cfg_gate: false
+  use_tactile_reconstruction: true
+  tactile_reconstruction_hidden_dim: 256
+```
+
+从完整的 tactile-token checkpoint 初始化，冻结整个原模型（包括触觉编码器），
+只训练新增的 `Linear → SiLU → Linear` 重建 MLP。输入为 `_encode_tactile()` 输出：
+开启 TCN 时取历史 TCN 和 `tactile_token_out` 之后的融合特征；关闭 TCN 时取历史 block
+中最新一帧的触觉 MLP 输出。目标为进入触觉编码器之前、已经归一化的当前帧
+左右手 marker，按左手、右手顺序展平拼接。输出维度从两手输入特征形状推导，
+UniVTAC 为 504 维，隐藏层宽度沿用 `tactile_reconstruction_hidden_dim`。
+使用全部触觉维度上的 MSE，替代动作/CFG loss；编码器和目标均停止梯度。
+该训练分支跳过 VLM/FM forward，直接检验触觉编码器及 TCN 的信息保留。
+当前逻辑替换了此前的 `最终 h_T → TCN embedding` 重建，其 loss 数值不可直接比较。
+该模式与 lambda gate、PEFT 互斥；重建头用于训练和离线评估，推理动作路径不使用它。
